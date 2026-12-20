@@ -7,6 +7,7 @@
 #include "mapgen/Region.hpp"
 #include "mapgen/Walker.hpp"
 #include "mapgen/Layers.hpp"
+#include "mapgen/LocalMap.hpp"
 #include "mapgen/MapCamera.hpp"
 #include "mapgen/utils.hpp"
 
@@ -35,6 +36,7 @@ public:
   bool locations = true;
   bool states = true;
   bool areas = false;
+  bool provinceColors = true;
   bool showWalkers = true;
   bool labels = true;
   bool blur = false;
@@ -60,6 +62,7 @@ public:
   MapDetail detail() const { return camera.detail(); }
   float zoom() const { return camera.zoom(); }
   bool showsProvinces() const { return camera.showsProvinces(); }
+  std::optional<LocalFeature> localFeatureAt(sf::Vector2f position) const;
   void setInspection(const std::vector<Region*>& regions);
   void drawInspection(const Region& anchor);
   void drawObjects(const std::vector<sf::ConvexShape>& objects);
@@ -77,6 +80,7 @@ private:
     sf::Text text;
     sf::RectangleShape background;
     bool capital;
+    int population;
   };
 
   sf::Texture iconAtlas;
@@ -93,23 +97,28 @@ private:
   sf::View rasterView;
   sf::Vector2u rasterSize;
   sf::Clock navigation;
+  sf::Clock zoomNavigation;
   bool viewDirty = true;
   sf::VertexArray inspection{sf::PrimitiveType::Triangles};
   std::vector<std::pair<std::string, sf::Vector2f>> politicalLabels;
   LayersManager layers;
+  LocalMap localMap;
+  std::shared_ptr<const RiverGeometry> riverGeometry;
   sf::Color bgColor{23, 23, 23};
   MapGenerator *mapgen;
   const Administration& administration;
   sf::Text watermark;
   bool needUpdate = true;
   bool rasterDirty = true;
+  MapDetail detailBuilt = MapDetail::Regional;
   bool provinceLayersBuilt = false;
+  bool detailedRoadsBuilt = false;
   std::vector<Walker> walkers;
   sf::Shader shader_blur;
   sf::Shader shader_mask;
   float uiScale;
 
-  void cameraChanged(MapDetail previous);
+  void cameraChanged();
   void rebuildLayers();
   void drawMap(bool refreshView);
   void drawTerrain();

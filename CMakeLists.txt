@@ -81,6 +81,11 @@ add_executable(mapgen
   src/Layers.cpp
   src/TerrainMesh.cpp
   src/RoadMesh.cpp
+  src/RiverGeometry.cpp
+  src/LocalDetail.cpp
+  src/SiteLayout.cpp
+  src/LocalMap.cpp
+  src/TownLayout.cpp
   src/Administration.cpp
   src/MapCamera.cpp
   src/Painter.cpp
@@ -112,3 +117,20 @@ configure_file(src/mask.frag "${asset_dir}/mask.frag" COPYONLY)
 install(TARGETS mapgen DESTINATION bin)
 install(FILES font.ttf src/blur.frag src/mask.frag DESTINATION bin)
 install(DIRECTORY images DESTINATION bin)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(mapgen-local-road-tests
+    tests/local-roads.cpp
+    src/LocalDetail.cpp
+    src/SiteLayout.cpp
+    src/LocalMap.cpp
+    src/TownLayout.cpp
+    src/RoadMesh.cpp
+    src/RiverGeometry.cpp
+    src/Layers.cpp
+    src/Walker.cpp
+  )
+  target_link_libraries(mapgen-local-road-tests PRIVATE libmapgen Threads::Threads SFML::Graphics)
+  add_test(NAME mapgen-local-roads COMMAND mapgen-local-road-tests)
+endif()

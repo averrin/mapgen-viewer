@@ -82,6 +82,8 @@ Application::~Application() {
 }
 
 void Application::startJob(Job job) {
+  lockedFeature.reset();
+  hoveredFeature.reset();
   panButton.reset();
   inspectedGroup = nullptr;
   inspectedRegions.clear();
@@ -178,8 +180,10 @@ void Application::processEvent(const sf::Event& event) {
           lastPanPixel = clicked->position;
         } else if (clicked->button == sf::Mouse::Button::Right && painter->info) {
           lock = !lock;
-          lockedRegion = lock ? mapgen->getRegion(nullptr, window.mapPixelToCoords(clicked->position))
-                              : nullptr;
+          const auto position = window.mapPixelToCoords(clicked->position);
+          lockedFeature = lock ? painter->localFeatureAt(position) : std::nullopt;
+          lockedRegion = !lock ? nullptr : lockedFeature ? mapgen->map->regions[lockedFeature->parent]
+                                                         : mapgen->getRegion(nullptr, position);
         }
       }
     }
@@ -365,6 +369,9 @@ void Application::drawControls() {
     if (ImGui::Checkbox("State areas", &painter->areas)) {
       painter->invalidate();
     }
+    if (ImGui::Checkbox("Province colors", &painter->provinceColors)) {
+      painter->invalidate();
+    }
     if (ImGui::Checkbox("Roads", &painter->roads)) {
       painter->invalidate();
     }
@@ -466,9 +473,12 @@ void Application::updateInspection(Region* anchor, MapDetail detail, const Provi
 void Application::drawInfo() {
   if (!gui->capturesMouse() && !panButton) {
     const auto pos = window.mapPixelToCoords(sf::Mouse::getPosition(window));
-    hoveredRegion = mapgen->getRegion(nullptr, pos);
+    hoveredFeature = painter->localFeatureAt(pos);
+    hoveredRegion = hoveredFeature ? mapgen->map->regions[hoveredFeature->parent]
+                                   : mapgen->getRegion(nullptr, pos);
   }
   auto* currentRegion = lock && lockedRegion ? lockedRegion : hoveredRegion;
+  const auto& feature = lock ? lockedFeature : hoveredFeature;
   const auto detail = painter->detail();
   const auto* province = painter->showsProvinces() ? administration.provinceFor(currentRegion) : nullptr;
   updateInspection(currentRegion, detail, province);
@@ -476,10 +486,20 @@ void Application::drawInfo() {
     ImGui::SetNextWindowFocus();
     focusInspector = false;
   }
-  infoWindow->draw(currentRegion, detail, inspectedRegions, province);
+  const auto* localFeature = painter->zoom() >= 4.f && feature ? &*feature : nullptr;
+  infoWindow->draw(currentRegion, detail, inspectedRegions, province, localFeature);
   if (!currentRegion) return;
 
   painter->drawInspection(*currentRegion);
+  if (localFeature) {
+    sf::CircleShape marker(localFeature->radius);
+    marker.setOrigin({localFeature->radius, localFeature->radius});
+    marker.setPosition(localFeature->position);
+    marker.setFillColor(sf::Color::Transparent);
+    marker.setOutlineThickness(0.18f);
+    marker.setOutlineColor(sf::Color(251, 224, 172));
+    window.draw(marker);
+  }
 
   if (rulerRegion != nullptr) {
     sf::ConvexShape rPolygon;

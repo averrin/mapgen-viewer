@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <chrono>
+#include <cstdlib>
 
 #include <SFML/Graphics.hpp>
 #include <SFML/Graphics/RenderWindow.hpp>
@@ -57,17 +58,6 @@ const std::map<std::string, sf::Color> stateColors = {
 };
 
 namespace {
-
-void appendStrip(std::vector<sf::Vertex>& batch, const sw::Spline& spline) {
-  const auto& strip = spline.getThickVertices();
-  if (strip.size() < 4) return;
-  if (!batch.empty()) {
-    // Each spline has an even number of vertices. Join strips with degenerate triangles.
-    batch.push_back(batch.back());
-    batch.push_back(strip.front());
-  }
-  batch.insert(batch.end(), strip.begin(), strip.end());
-}
 
 std::uint8_t channel(float value) {
   return static_cast<std::uint8_t>(std::clamp(value, 0.f, 255.f));
@@ -138,43 +128,48 @@ std::uint8_t channel(float value) {
   }
 
   void Painter::resetRoutes() {
+    localMap.reset();
+    riverGeometry.reset();
     walkers.clear();
     invalidate();
   }
 
   void Painter::invalidate() { needUpdate = true; }
 
-  void Painter::cameraChanged(MapDetail previous) {
+  void Painter::cameraChanged() {
     window->setView(camera.view());
     navigation.restart();
     viewDirty = true;
-    if (camera.detail() != previous) {
-      invalidate();
-    }
   }
 
   void Painter::resizeCamera() {
     camera.resize(window->getSize());
-    cameraChanged(camera.detail());
+    cameraChanged();
   }
 
   void Painter::resetCamera() {
-    const auto previous = camera.detail();
-    if (camera.resetView()) cameraChanged(previous);
+    if (camera.resetView()) {
+      zoomNavigation.restart();
+      cameraChanged();
+    }
   }
 
   void Painter::setDetail(MapDetail level) {
-    const auto previous = camera.detail();
-    if (camera.setDetail(level)) cameraChanged(previous);
+    if (camera.setDetail(level)) {
+      zoomNavigation.restart();
+      cameraChanged();
+    }
   }
 
   void Painter::pan(sf::Vector2f pixels) {
-    if (camera.pan(pixels)) cameraChanged(camera.detail());
+    if (camera.pan(pixels)) cameraChanged();
   }
 
   void Painter::zoomAt(float steps, sf::Vector2f pixel) {
-    const auto previous = camera.detail();
-    if (camera.zoomAt(steps, pixel)) cameraChanged(previous);
+    if (camera.zoomAt(steps, pixel)) {
+      zoomNavigation.restart();
+      cameraChanged();
+    }
   }
 
   void Painter::setInspection(const std::vector<Region*>& regions) {
@@ -203,24 +198,28 @@ std::uint8_t channel(float value) {
   }
 
   void Painter::drawRivers() {
-    std::vector<sf::Vertex> batch;
-    for (const auto* river : mapgen->map->rivers) {
-      const auto count = river->points->size();
-      if (count < 2) continue;
-      sw::Spline line;
-      line.setThickness(3.f);
-      line.setColor(sf::Color(66, 66, 96, channel(255.f * (count - 1) / count)));
-      for (std::size_t i = 0; i < count; ++i) {
-        line.addVertex(i, sf::Vector2f(*(*river->points)[i]));
-        line.setThickness(i, 2.f * i / count);
+    if (!riverGeometry) {
+      auto geometry = std::make_shared<RiverGeometry>();
+      for (const auto* river : mapgen->map->rivers) {
+        if (!river || !river->points || river->points->size() < 2) continue;
+        const auto count = river->points->size();
+        sw::Spline line;
+        line.setThickness(3.f);
+        line.setColor(sf::Color(66, 66, 96, channel(255.f * (count - 1) / count)));
+        for (std::size_t i = 0; i < count; ++i) {
+          line.addVertex(i, sf::Vector2f(*(*river->points)[i]));
+          line.setThickness(i, 2.f * i / count);
+        }
+        line.setBezierInterpolation();
+        line.setInterpolationSteps(10);
+        line.smoothHandles();
+        line.update();
+        geometry->addStrip(line.getThickVertices());
       }
-      line.setBezierInterpolation();
-      line.setInterpolationSteps(10);
-      line.smoothHandles();
-      line.update();
-      appendStrip(batch, line);
+      riverGeometry = std::move(geometry);
+      localMap.setRiverGeometry(riverGeometry);
     }
-    layers.getLayer("rivers")->addMesh(std::move(batch), nullptr, sf::PrimitiveType::TriangleStrip);
+    layers.getLayer("rivers")->addMesh(riverGeometry->vertices(), nullptr, sf::PrimitiveType::TriangleStrip);
   }
 
   void Painter::drawRoads() {
@@ -231,13 +230,13 @@ std::uint8_t channel(float value) {
 
     std::unordered_map<const Region*, std::size_t> nodeIndex;
     std::map<EdgeKey, std::size_t> edgeIndex;
-    std::vector<RoadNode> nodes;
+    std::vector<const Region*> nodes;
     std::vector<RoadEdge> edges;
     std::vector<const Road*> visibleRoutes;
     const auto addNode = [&](const Region* region) {
       const auto [entry, inserted] = nodeIndex.try_emplace(region, nodes.size());
       if (inserted) {
-        nodes.push_back({sf::Vector2f(*region->site), region->megaCluster->isLand});
+        nodes.push_back(region);
       }
       return entry->second;
     };
@@ -278,7 +277,52 @@ std::uint8_t channel(float value) {
       }
     }
 
-    auto mesh = buildRoadMesh(nodes, edges);
+    struct RouteSegments {
+      std::size_t first;
+      std::optional<std::size_t> second;
+    };
+    RoadGraph graph;
+    std::vector<RouteSegments> segments;
+    segments.reserve(edges.size());
+    const bool local = camera.showsLocalDetail();
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+      const auto* region = nodes[i];
+      const auto id = local ? localMap.anchor(*region) : RoadPointId{RoadPointKind::Anchor, i};
+      graph.addNode(id, {sf::Vector2f(*region->site), region->megaCluster->isLand});
+    }
+    for (const auto& edge : edges) {
+      const auto* crossing = local ? localMap.crossing(*nodes[edge.first], *nodes[edge.second]) : nullptr;
+      if (crossing) {
+        const auto via = graph.addNode(crossing->id, {crossing->position, true});
+        segments.push_back({graph.addEdge(edge.first, via, edge.traffic),
+                            graph.addEdge(via, edge.second, edge.traffic)});
+      } else {
+        segments.push_back({graph.addEdge(edge.first, edge.second, edge.traffic), std::nullopt});
+      }
+    }
+
+    auto mesh = buildRoadMesh(graph.nodes(), graph.edges(), local ? riverGeometry.get() : nullptr);
+    if (local && riverGeometry) {
+      riverGeometry->clipRoads(mesh.vertices);
+      std::map<std::size_t, std::size_t> ordinals;
+      std::vector<LocalFeature> features;
+      for (std::size_t i = 0; i < edges.size(); ++i) {
+        const auto& segment = segments[i];
+        const auto& edge = edges[i];
+        if (!graph.nodes()[edge.first].land || !graph.nodes()[edge.second].land) continue;
+        const auto& first = mesh.centerlines[segment.first];
+        std::vector<sf::Vector2f> path(first.begin(), first.end());
+        if (segment.second) {
+          const auto& second = mesh.centerlines[*segment.second];
+          path.insert(path.end(), second.begin() + 1, second.end());
+        }
+        const auto parent = std::min(localMap.anchor(*nodes[edge.first]).first,
+                                     localMap.anchor(*nodes[edge.second]).first);
+        appendBridges(mesh.vertices, features, path, *riverGeometry, parent, ordinals[parent],
+                      landRoadRadius(edge) + 0.13f);
+      }
+      localMap.setArterialBridges(std::move(features));
+    }
     layers.getLayer("roads")->addMesh(std::move(mesh.vertices));
 
     walkers.clear();
@@ -293,15 +337,22 @@ std::uint8_t channel(float value) {
       if (!forward && !reverse) continue;
 
       std::vector<sf::Vector2f> path{sf::Vector2f(*first->site)};
+      const auto append = [&](std::size_t segment, bool forward) {
+        const auto& line = mesh.centerlines[segment];
+        if (forward) path.insert(path.end(), line.begin() + 1, line.end());
+        else path.insert(path.end(), line.rbegin() + 1, line.rend());
+      };
       auto previous = nodeIndex.at(first);
       for (std::size_t i = 1; i < regions.size(); ++i) {
         const auto next = nodeIndex.at(regions[i]);
         const auto key = edgeKey(previous, next);
-        const auto& centerline = mesh.centerlines[edgeIndex.at(key)];
+        const auto& segment = segments[edgeIndex.at(key)];
         if (previous == key.first) {
-          path.insert(path.end(), centerline.begin() + 1, centerline.end());
+          append(segment.first, true);
+          if (segment.second) append(*segment.second, true);
         } else {
-          path.insert(path.end(), centerline.rbegin() + 1, centerline.rend());
+          if (segment.second) append(*segment.second, false);
+          append(segment.first, false);
         }
         previous = next;
       }
@@ -314,6 +365,10 @@ std::uint8_t channel(float value) {
     const auto size = sf::Vector2f(window->getSize());
     return pixel.x >= -padding && pixel.y >= -padding &&
            pixel.x < size.x + padding && pixel.y < size.y + padding;
+  }
+
+  std::optional<LocalFeature> Painter::localFeatureAt(sf::Vector2f position) const {
+    return camera.showsLocalDetail() ? localMap.featureAt(position, roads) : std::nullopt;
   }
 
   void Painter::prepareAnnotations() {
@@ -333,51 +388,65 @@ std::uint8_t channel(float value) {
 
     cityLabels.clear();
     cityLabels.reserve(map.cities.size());
+    const bool local = camera.showsLocalDetail();
     for (const auto* city : map.cities) {
-      sf::Text label(sffont, city->name, static_cast<unsigned>(11.f * uiScale));
+      const float size = local && !city->isCapital ? 9.f : 11.f;
+      sf::Text label(sffont, city->name, static_cast<unsigned>(size * uiScale));
       label.setFillColor(sf::Color(255, 255, 220));
 
       sf::RectangleShape background({label.getLocalBounds().size.x + 8.f * uiScale,
-                                     18.f * uiScale});
-      background.setFillColor(sf::Color(50, 30, 22, 200));
+                                     (size + 7.f) * uiScale});
+      background.setFillColor(sf::Color(50, 30, 22, local ? 151 : 200));
       const auto color = city->region->state ? stateColors.find(city->region->state->name)
                                             : stateColors.end();
       background.setOutlineColor(states && color != stateColors.end()
           ? color->second : sf::Color(200, 200, 180, 180));
       background.setOutlineThickness(1.f);
       cityLabels.push_back({sf::Vector2f(*city->region->site), std::move(label),
-                            std::move(background), city->isCapital});
+                            std::move(background), city->isCapital, city->population});
+    }
+    if (local) {
+      std::stable_sort(cityLabels.begin(), cityLabels.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.capital, a.population) > std::tie(b.capital, b.population);
+      });
     }
   }
 
   void Painter::drawLabels() {
+    const bool local = camera.showsLocalDetail();
+    std::vector<sf::FloatRect> occupied;
+    const auto overlaps = [&](const auto& bounds) {
+      return std::any_of(occupied.begin(), occupied.end(),
+                         [&](const auto& other) { return bounds.findIntersection(other).has_value(); });
+    };
     for (auto& city : cityLabels) {
       if (camera.detail() == MapDetail::World && !city.capital) continue;
       const sf::Vector2f pixel(window->mapCoordsToPixel(city.position, camera.view()));
       if (!visible(pixel, 64.f * uiScale)) continue;
       city.text.setPosition(pixel + sf::Vector2f(0.f, 10.f) * uiScale);
       city.background.setPosition(pixel + sf::Vector2f(-4.f, 7.f) * uiScale);
+      if (local) {
+        const auto bounds = city.background.getGlobalBounds();
+        if (overlaps(bounds)) continue;
+        occupied.push_back(bounds);
+      }
       window->draw(city.background);
       window->draw(city.text);
     }
 
-    const float labelSize = camera.showsProvinces() ? 13.f : 17.f;
-    std::vector<sf::FloatRect> occupied;
+    const float labelSize = local ? 10.f : camera.showsProvinces() ? 13.f : 17.f;
     for (const auto& [name, position] : politicalLabels) {
       const sf::Vector2f pixel(window->mapCoordsToPixel(position, camera.view()));
       if (!visible(pixel, 60.f * uiScale)) continue;
       sf::Text label(sffont, name, static_cast<unsigned>(labelSize * uiScale));
-      label.setFillColor(sf::Color(255, 240, 197));
+      label.setFillColor(sf::Color(255, 240, 197, local ? 180 : 255));
       label.setOutlineColor(bgColor);
       label.setOutlineThickness(2.f);
       const auto bounds = label.getLocalBounds();
       label.setOrigin(bounds.position + bounds.size / 2.f);
       label.setPosition(pixel);
       const auto screenBounds = label.getGlobalBounds();
-      if (std::any_of(occupied.begin(), occupied.end(),
-                      [&](const auto& other) { return screenBounds.findIntersection(other).has_value(); })) {
-        continue;
-      }
+      if (overlaps(screenBounds)) continue;
       occupied.push_back(screenBounds);
       window->draw(label);
     }
@@ -393,7 +462,7 @@ std::uint8_t channel(float value) {
     layers.getLayer("forrest")->enabled = useTextures;
     layers.getLayer("lakes");
     layers.getLayer("stateAreas")->enabled = areas || camera.detail() == MapDetail::World ||
-                                              camera.showsProvinces();
+                                              (camera.showsProvinces() && provinceColors);
     layers.getLayer("urban")->enabled = camera.detail() != MapDetail::World;
     auto* rivers = layers.getLayer("rivers");
     rivers->mask = land;
@@ -462,15 +531,28 @@ std::uint8_t channel(float value) {
         std::min(limit, static_cast<unsigned>(std::ceil(size.x * overscan))),
         std::min(limit, static_cast<unsigned>(std::ceil(size.y * overscan)))};
     const auto& view = camera.view();
+    const bool settled = !viewDirty || navigation.getElapsedTime() > sf::milliseconds(130);
+    const bool zoomSettled = zoomNavigation.getElapsedTime() > sf::milliseconds(130);
+    const bool detailChanged = detailBuilt != camera.detail() ||
+                               provinceLayersBuilt != camera.showsProvinces() ||
+                               detailedRoadsBuilt != camera.showsLocalDetail();
 
-    if (needUpdate || provinceLayersBuilt != camera.showsProvinces()) {
+    if (needUpdate || (detailChanged && (zoomSettled || refreshView))) {
+      const auto started = std::chrono::steady_clock::now();
       rebuildLayers();
+      detailBuilt = camera.detail();
       provinceLayersBuilt = camera.showsProvinces();
+      detailedRoadsBuilt = camera.showsLocalDetail();
       needUpdate = false;
       rasterDirty = true;
+      static const bool profile = std::getenv("MAPGEN_LOCAL_PROFILE") != nullptr;
+      if (profile) {
+        std::clog << "Base layers ms="
+                  << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count()
+                  << '\n';
+      }
     }
 
-    const bool settled = !viewDirty || navigation.getElapsedTime() > sf::milliseconds(130);
     if ((rasterSize != pixels || rasterDirty || viewDirty) &&
         (rasterSize.x == 0 || settled || refreshView)) {
       const auto start = std::chrono::steady_clock::now();
@@ -589,7 +671,8 @@ std::uint8_t channel(float value) {
       const sf::Vector2f pixel(window->mapCoordsToPixel(icon.position, camera.view()));
       if (!visible(pixel, 20.f * uiScale)) continue;
 
-      const float scale = uiScale * (icon.roadside ? 0.75f : 1.f);
+      const float scale = uiScale * (icon.roadside ? 0.75f : 1.f) *
+                          (camera.showsLocalDetail() ? 0.81f : 1.f);
       const sf::Vector2f size{std::round(icon.tile.size.x * scale),
                               std::round(icon.tile.size.y * scale)};
       const sf::Vector2f top{std::round(pixel.x - size.x / 2.f),
@@ -699,7 +782,7 @@ std::uint8_t channel(float value) {
       }
 
       if (cell.land && !cell.lake && region->state) {
-        if (const auto* province = provinces ? administration.provinceFor(region) : nullptr) {
+        if (const auto* province = provinces && provinceColors ? administration.provinceFor(region) : nullptr) {
           cell.stateArea = provinceTints[province->tint % provinceTints.size()];
         } else if (world || areas) {
           const auto color = stateColors.find(region->state->name);
@@ -710,8 +793,9 @@ std::uint8_t channel(float value) {
         }
       }
       if (!world && region->urbanCity && (local || region->urbanCity->builtUp.size() > 1)) {
-        cell.urbanArea = region->city ? sf::Color(223, 180, 130, 228)
-                                     : sf::Color(199, 144, 106, 197);
+        const bool detailed = camera.showsLocalDetail();
+        cell.urbanArea = region->city ? sf::Color(223, 180, 130, detailed ? 148 : 228)
+                                     : sf::Color(199, 144, 106, detailed ? 113 : 197);
       }
       if (region->cluster->isLand) {
         if (heights) cell.heightOverlay = sf::Color(channel(255.f * height / 1.6f), 20, 20);
@@ -756,7 +840,13 @@ std::uint8_t channel(float value) {
 
     window->clear(bgColor);
     window->setView(camera.view());
+    const bool local = camera.showsLocalDetail();
+    if (local) localMap.prepare(*mapgen->map);
     drawMap(refreshView);
+    if (local) {
+      localMap.draw(*window, camera.view(), roads, showWalkers,
+                    elapsed.asSeconds(), refreshView);
+    }
 
     window->setView(sf::View(sf::FloatRect({0.f, 0.f}, sf::Vector2f(size))));
     if (locations) drawLocations();
@@ -764,8 +854,13 @@ std::uint8_t channel(float value) {
     if (roads && showWalkers && camera.detail() != MapDetail::World) {
       for (auto& walker : walkers) {
         walker.advance(std::min(elapsed.asSeconds(), 0.1f));
-        const sf::Vector2f pixel(window->mapCoordsToPixel(walker.shape.getPosition(), camera.view()));
+        const auto position = walker.shape.getPosition();
+        const sf::Vector2f pixel(window->mapCoordsToPixel(position, camera.view()));
         if (!visible(pixel, 8.f * uiScale)) continue;
+        if (local && riverGeometry && riverGeometry->contains(position)) {
+          const auto feature = localMap.featureAt(position, roads);
+          if (!feature || feature->kind != LocalSite::Bridge) continue;
+        }
         auto marker = walker.shape;
         marker.setPosition(pixel);
         marker.setScale({uiScale, uiScale});

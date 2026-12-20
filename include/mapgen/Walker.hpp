@@ -7,7 +7,7 @@
 class Walker {
 public:
   Walker(const std::vector<sf::Vector2f>& route, bool reverse);
-  void advance(float seconds);
+  void advance(float seconds, float speed = 42.f);
   sf::CircleShape shape{2.25f};
 
 private:

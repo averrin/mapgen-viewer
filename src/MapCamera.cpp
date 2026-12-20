@@ -29,7 +29,7 @@ bool MapCamera::zoomAt(float steps, sf::Vector2f pixel) {
 }
 
 bool MapCamera::setDetail(MapDetail detail) {
-  constexpr float factors[] = {0.77f, 1.3f, 3.f};
+  constexpr float factors[] = {0.77f, 1.3f, 4.5f};
   return setZoom(factors[static_cast<unsigned>(detail)], viewport / 2.f);
 }
 

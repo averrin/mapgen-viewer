@@ -17,6 +17,7 @@ public:
   float zoom() const { return zoomFactor; }
   MapDetail detail() const;
   bool showsProvinces() const { return zoomFactor >= 2.f; }
+  bool showsLocalDetail() const { return zoomFactor >= 4.f; }
 
 private:
   void constrain();

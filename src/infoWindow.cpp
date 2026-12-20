@@ -11,7 +11,7 @@ InfoWindow::InfoWindow(sf::RenderWindow *w) : window(w) {
 }
 
 void InfoWindow::draw(Region* currentRegion, MapDetail level, const std::vector<Region*>& regions,
-                      const Province* province) {
+                      const Province* province, const LocalFeature* feature) {
   if (!ImGui::Begin("Region info")) {
     ImGui::End();
     return;
@@ -20,6 +20,13 @@ void InfoWindow::draw(Region* currentRegion, MapDetail level, const std::vector<
     ImGui::TextUnformatted("Hover over the map to inspect it.");
     ImGui::End();
     return;
+  }
+
+  if (feature) {
+    ImGui::TextUnformatted(feature->name.empty() ? localSiteName(feature->kind) : feature->name.c_str());
+    if (!feature->name.empty()) ImGui::TextUnformatted(localSiteName(feature->kind));
+    ImGui::TextDisabled("Cell %zu · Feature %zu", feature->parent + 1, feature->ordinal + 1);
+    ImGui::Separator();
   }
 
   const auto* city = level == MapDetail::World ? nullptr : currentRegion->urbanCity;

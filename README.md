@@ -70,7 +70,29 @@ The MapGen panel can also switch directly between zoom levels.
 - **Local** shows individual cell boundaries and exposes the selected cell’s
   terrain, climate, and economy data.
 
+At **×4** and above, the viewer streams and caches local parcels, streets,
+and buildings. Parcels vary in size, with finer detail near roads and in towns.
+Main roads and route markers follow a shared graph across cell boundaries.
+Local streets inherit the opacity of the main roads that feed them. Each town
+uses one street plan across its urban cells. Large cities add secondary streets,
+civic squares, markets, and denser street fronts. Ports and fishing villages
+build piers along the shore, and forts, mines, farms, inns, caves, and lighthouses
+have their own layouts. Slopes and waterways shape the street network.
+At close zoom, short tracks join rural buildings to the road network, watermills
+sit on accessible riverbanks, and bridges mark road crossings. Open the
+inspector with **I** and hover over a local feature to see its identity.
+Right-click to keep that feature selected while panning.
+
+Visible tiles load first. Panning also fetches detail ahead of the viewport
+and limits how much geometry uploads each frame. PNG exports wait for the
+visible detail. For a short streaming trace, launch with `MAPGEN_LOCAL_PROFILE=1`.
+
+Run the local road and subdivision regressions with `ctest --test-dir build`.
+With an X11 display, run `./build/mapgen-local-road-tests --streaming` for the
+cache eviction and map reset checks.
+
 At **×2** and above, the map shows province colors, borders, and names.
+Use **MapGen → Info toggles → Province colors** to show or hide province fills.
 The inspector identifies the selected province on land. Select a province
 under **Objects → Provinces** to highlight its cells on the map.
 The map seed determines whether generation creates two, three, or four countries.

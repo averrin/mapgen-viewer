@@ -1,0 +1,354 @@
+#include "mapgen/SiteLayout.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+
+namespace {
+using Point = sf::Vector2f;
+
+constexpr sf::Color stone(157, 145, 123, 242);
+constexpr sf::Color slate(77, 89, 98, 251);
+constexpr sf::Color tile(158, 77, 52, 251);
+constexpr sf::Color wood(144, 105, 68, 249);
+constexpr sf::Color yard(175, 149, 109, 211);
+constexpr sf::Color paving(201, 181, 146, 242);
+constexpr sf::Color grass(99, 123, 66, 227);
+
+Point unit(Point direction) {
+  return direction.lengthSquared() > 0.0001f ? direction.normalized() : Point{1.f, 0.f};
+}
+
+float distanceSquared(Point point, const LocalSegment& segment) {
+  const auto& [a, b] = segment;
+  const auto delta = b - a;
+  const auto length = delta.lengthSquared();
+  const auto fraction = length > 0.0001f ? std::clamp((point - a).dot(delta) / length, 0.f, 1.f) : 0.f;
+  return (point - a - delta * fraction).lengthSquared();
+}
+
+Point project(Point point, const LocalSegment& segment) {
+  const auto delta = segment.second - segment.first;
+  if (delta.lengthSquared() <= 0.0001f) return segment.first;
+  return segment.first + delta * std::clamp((point - segment.first).dot(delta) / delta.lengthSquared(), 0.f, 1.f);
+}
+
+bool fits(const LocalCellInput& cell, Point position, float radius) {
+  for (std::size_t i = 0; i < cell.boundary.size(); ++i) {
+    const auto a = cell.boundary[i];
+    const auto edge = cell.boundary[(i + 1) % cell.boundary.size()] - a;
+    const float length = edge.length();
+    const float sign = edge.cross(cell.center - a) < 0.f ? -1.f : 1.f;
+    if (length > 0.001f && sign * edge.cross(position - a) < radius * length) return false;
+  }
+  return true;
+}
+
+struct Plan {
+  LocalDetailMesh& mesh;
+  Point origin;
+  Point along;
+  float scale;
+
+  Point at(Point local) const {
+    return origin + (along * local.x + Point{-along.y, along.x} * local.y) * scale;
+  }
+
+  template<std::size_t N>
+  void polygon(std::vector<sf::Vertex>& out, const std::array<Point, N>& points, sf::Color color) const {
+    for (std::size_t i = 1; i + 1 < points.size(); ++i) {
+      out.insert(out.end(), {{at(points.front()), color}, {at(points[i]), color}, {at(points[i + 1]), color}});
+    }
+  }
+
+  void rect(std::vector<sf::Vertex>& out, Point low, Point high, sf::Color color) const {
+    const std::array corners{low, Point{high.x, low.y}, high, Point{low.x, high.y}};
+    polygon(out, corners, color);
+  }
+
+  void roof(Point low, Point high, sf::Color color) const {
+    const Point shadow{0.05f, 0.07f};
+    rect(mesh.buildings, low + shadow, high + shadow, sf::Color(37, 34, 30, 120));
+    const auto ridge = (low.y + high.y) / 2.f;
+    rect(mesh.buildings, low, {high.x, ridge}, color + sf::Color(24, 21, 17, 0));
+    rect(mesh.buildings, {low.x, ridge}, high, color);
+  }
+
+  void disc(Point center, float radius, sf::Color color) const {
+    std::array<Point, 9> points{center};
+    for (std::size_t i = 1; i < points.size(); ++i) {
+      points[i] = center + Point(radius, sf::degrees(static_cast<float>(i - 1) * 360.f / 7.f));
+    }
+    polygon(mesh.buildings, points, color);
+  }
+};
+
+float preferredSize(LocalSite site) {
+  switch (site) {
+  case LocalSite::Civic: return 5.3f;
+  case LocalSite::Fort: return 5.0f;
+  case LocalSite::Farm: return 4.7f;
+  case LocalSite::Port:
+  case LocalSite::Market:
+  case LocalSite::Mine: return 4.1f;
+  case LocalSite::Inn:
+  case LocalSite::Fishing: return 3.2f;
+  case LocalSite::Lighthouse:
+  case LocalSite::Cave: return 2.5f;
+  case LocalSite::Mill: return 3.2f;
+  case LocalSite::Bridge: return 0.f;
+  }
+  return 3.f;
+}
+
+void drawSite(const Plan& plan, LocalSite site) {
+  auto& ground = plan.mesh.ground;
+  auto& buildings = plan.mesh.buildings;
+  switch (site) {
+  case LocalSite::Civic:
+    plan.rect(ground, {-0.77f, -0.62f}, {0.77f, 0.63f}, paving);
+    for (float x : {-0.65f, -0.2f, 0.25f, 0.70f}) {
+      plan.rect(ground, {x, -0.61f}, {x + 0.025f, 0.62f}, yard);
+    }
+    plan.roof({-0.64f, -0.52f}, {0.64f, -0.12f}, slate);
+    plan.roof({-0.16f, -0.64f}, {0.16f, 0.02f}, tile);
+    plan.disc({0.f, 0.32f}, 0.15f, stone);
+    plan.disc({0.f, 0.32f}, 0.10f, sf::Color(96, 142, 153));
+    break;
+  case LocalSite::Market:
+    plan.rect(ground, {-0.71f, -0.65f}, {0.71f, 0.65f}, paving);
+    plan.roof({-0.62f, -0.55f}, {0.62f, -0.27f}, wood);
+    for (float y : {0.02f, 0.34f}) {
+      for (float x : {-0.54f, -0.18f, 0.18f, 0.54f}) {
+        plan.roof({x - 0.13f, y}, {x + 0.13f, y + 0.15f},
+                  x * y > 0.f ? sf::Color(166, 74, 62) : sf::Color(180, 151, 87));
+      }
+    }
+    break;
+  case LocalSite::Port:
+  case LocalSite::Fishing:
+    plan.rect(ground, {-0.75f, -0.54f}, {0.75f, 0.54f}, yard);
+    plan.roof({-0.61f, -0.48f}, {0.58f, -0.15f}, site == LocalSite::Port ? slate : tile);
+    for (float x : {-0.46f, 0.12f, 0.44f}) {
+      plan.roof({x - 0.09f, 0.14f}, {x + 0.16f, 0.44f}, wood);
+    }
+    break;
+  case LocalSite::Fort:
+    plan.rect(ground, {-0.69f, -0.66f}, {0.69f, 0.66f}, grass);
+    for (float side : {-1.f, 1.f}) {
+      const float y = side * 0.58f;
+      const float x = side * 0.61f;
+      plan.rect(buildings, {-0.66f, y - 0.055f}, {0.66f, y + 0.055f}, stone);
+      plan.rect(buildings, {x - 0.055f, -0.60f}, {x + 0.055f, 0.60f}, stone);
+    }
+    for (float x : {-0.61f, 0.61f}) {
+      for (float y : {-0.58f, 0.58f}) plan.disc({x, y}, 0.15f, slate);
+    }
+    plan.roof({-0.27f, -0.30f}, {0.27f, 0.22f}, slate);
+    break;
+  case LocalSite::Farm:
+    for (float x : {-0.73f, -0.47f, -0.21f}) {
+      plan.rect(ground, {x, -0.62f}, {x + 0.21f, 0.63f}, sf::Color(179, 146, 70, 207));
+      for (float y = -0.53f; y < 0.63f; y += 0.18f) {
+        plan.rect(ground, {x + 0.01f, y}, {x + 0.20f, y + 0.04f}, grass);
+      }
+    }
+    plan.rect(ground, {0.065f, -0.56f}, {0.63f, 0.56f}, yard);
+    plan.roof({0.12f, -0.49f}, {0.56f, -0.17f}, tile);
+    plan.roof({0.24f, 0.12f}, {0.60f, 0.39f}, wood);
+    break;
+  case LocalSite::Inn:
+    plan.rect(ground, {-0.74f, -0.53f}, {0.74f, 0.53f}, paving);
+    plan.roof({-0.66f, -0.46f}, {0.67f, -0.07f}, tile);
+    plan.roof({-0.66f, -0.07f}, {-0.33f, 0.44f}, tile);
+    plan.roof({0.39f, 0.10f}, {0.67f, 0.45f}, wood);
+    break;
+  case LocalSite::Mine:
+    plan.rect(ground, {-0.73f, -0.53f}, {0.72f, 0.53f}, yard);
+    plan.roof({-0.64f, -0.40f}, {-0.18f, 0.23f}, slate);
+    plan.rect(buildings, {-0.55f, -0.12f}, {-0.26f, 0.32f}, sf::Color(42, 37, 32));
+    for (float y : {0.01f, 0.12f}) {
+      plan.rect(buildings, {-0.28f, y}, {0.56f, y + 0.03f}, slate);
+    }
+    plan.roof({0.12f, -0.42f}, {0.64f, -0.17f}, wood);
+    for (float x : {-0.03f, 0.24f, 0.48f}) plan.disc({x, 0.33f}, 0.12f, stone);
+    break;
+  case LocalSite::Lighthouse:
+    plan.disc({}, 0.42f, stone);
+    plan.disc({}, 0.26f, sf::Color(229, 218, 183));
+    plan.disc({}, 0.16f, tile);
+    plan.disc({}, 0.075f, sf::Color(248, 208, 112));
+    plan.roof({0.36f, -0.14f}, {0.68f, 0.18f}, slate);
+    break;
+  case LocalSite::Cave:
+    plan.disc({-0.19f, -0.05f}, 0.50f, stone);
+    plan.disc({0.22f, -0.10f}, 0.33f, slate);
+    plan.disc({0.f, 0.15f}, 0.24f, sf::Color(36, 36, 34));
+    plan.disc({0.52f, 0.29f}, 0.10f, stone);
+    break;
+  case LocalSite::Mill:
+    plan.rect(ground, {-0.58f, -0.57f}, {0.64f, 0.57f}, yard);
+    plan.roof({-0.44f, -0.40f}, {0.48f, 0.04f}, tile);
+    plan.disc({0.18f, 0.25f}, 0.25f, wood);
+    for (float x : {0.02f, 0.14f, 0.26f}) {
+      plan.rect(buildings, {x, 0.08f}, {x + 0.04f, 0.46f}, stone);
+    }
+    break;
+  case LocalSite::Bridge: break;
+  }
+}
+
+bool waterfront(LocalSite site) {
+  return site == LocalSite::Port || site == LocalSite::Fishing || site == LocalSite::Lighthouse;
+}
+
+bool crossesWater(Point from, Point to, const std::vector<LocalSegment>& waterways) {
+  const auto along = to - from;
+  for (const auto& [first, second] : waterways) {
+    const auto water = second - first;
+    const float denominator = along.cross(water);
+    if (std::abs(denominator) < 0.0001f) continue;
+    const float t = (first - from).cross(water) / denominator;
+    const float u = (first - from).cross(along) / denominator;
+    if (t >= 0.f && t <= 1.f && u >= 0.f && u <= 1.f) return true;
+  }
+  return false;
+}
+
+void drawTrack(LocalDetailMesh& mesh, Point from, Point to, unsigned traffic,
+               const std::vector<LocalSegment>& waterways) {
+  if ((from - to).lengthSquared() < 0.01f || crossesWater(from, to, waterways)) return;
+  const auto path = buildRoadMesh({{from, true}, {to, true}}, {{0, 1, traffic, RoadKind::Track}});
+  mesh.streets.insert(mesh.streets.end(), path.vertices.begin(), path.vertices.end());
+}
+
+void drawDocks(LocalDetailMesh& mesh, const LocalCellInput& cell, LocalSite site,
+               const LocalSegment& shore, Point landing, float scale) {
+  if (site == LocalSite::Lighthouse) return;
+  const auto edge = shore.second - shore.first;
+  const auto length = edge.length();
+  if (length < 1.f) return;
+  auto axis = edge / length;
+  if (axis.cross(cell.center - landing) > 0.f) axis = -axis;
+  const float span = std::min(scale, 0.40f * length);
+  const Plan dock{mesh, landing, axis, span};
+  dock.rect(mesh.buildings, {-0.83f, -0.17f}, {0.83f, 0.23f}, wood);
+  const int count = site == LocalSite::Port && length > 4.f ? 3 : 1;
+  for (int i = 0; i < count; ++i) {
+    const float x = (static_cast<float>(i) - (count - 1) / 2.f) * 0.52f;
+    const float end = site == LocalSite::Port ? 1.37f - std::abs(x) * 0.24f : 0.91f;
+    dock.rect(mesh.buildings, {x - 0.09f, 0.17f}, {x + 0.09f, end}, wood);
+    dock.rect(mesh.buildings, {x - 0.12f, end - 0.14f}, {x + 0.12f, end}, stone);
+  }
+}
+}
+
+std::optional<SitePlot> appendSiteLayout(LocalDetailMesh& mesh, const LocalCellInput& cell,
+                                         LocalSite site, const std::vector<LocalSegment>& streets,
+                                         const std::vector<LocalSegment>& waterways,
+                                         const std::vector<SitePlot>& occupied) {
+  if (cell.boundary.size() < 3 || site == LocalSite::Bridge) return std::nullopt;
+  Point axis{1.f, 0.f};
+  if (!cell.roadCrossings.empty()) {
+    const auto leading = std::max_element(cell.roadCrossings.begin(), cell.roadCrossings.end(),
+                                         [](const auto& a, const auto& b) { return a.traffic < b.traffic; });
+    axis = unit(leading->position - cell.center);
+  } else if (!streets.empty()) {
+    axis = unit(streets.front().second - streets.front().first);
+  }
+  const LocalSegment* shore = nullptr;
+  if (waterfront(site) && !cell.shore.empty()) {
+    float best = std::numeric_limits<float>::max();
+    for (const auto& edge : cell.shore) {
+      if ((edge.second - edge.first).lengthSquared() < 4.f) continue;
+      const auto focus = cell.landing.value_or(cell.center);
+      const float score = distanceSquared(focus, edge);
+      if (score < best) {
+        shore = &edge;
+        best = score;
+      }
+    }
+    if (shore) axis = unit(shore->second - shore->first);
+  }
+
+  const auto millBank = std::min_element(waterways.begin(), waterways.end(), [&](const auto& a, const auto& b) {
+    return distanceSquared(cell.center, a) < distanceSquared(cell.center, b);
+  });
+  if (site == LocalSite::Mill && (millBank == waterways.end() || cell.roadCrossings.empty())) return std::nullopt;
+  Point coast = cell.center;
+  if (shore) {
+    const auto middle = (shore->first + shore->second) / 2.f;
+    coast = cell.landing ? (project(*cell.landing, *shore) + middle) / 2.f : middle;
+  } else if (site == LocalSite::Mill) {
+    coast = project(cell.center, *millBank);
+    axis = unit(millBank->second - millBank->first);
+  }
+  const bool needsBank = shore || site == LocalSite::Mill;
+  const Point across{-axis.y, axis.x};
+  const Point inland = unit(cell.center - coast);
+  const float side = cell.seed % 2 ? 1.f : -1.f;
+  for (float factor : {1.f, 0.76f, 0.54f, 0.36f}) {
+    const float scale = preferredSize(site) * factor;
+    const float radius = scale * 1.06f;
+    const float bankSetback = site == LocalSite::Mill ? radius + 1.45f : radius * 1.25f + 0.30f;
+    const auto shoreCandidate = coast + inland * bankSetback;
+    const auto candidate = needsBank ? shoreCandidate : cell.center;
+    const float offset = radius + 1.25f;
+    const std::array positions{candidate, candidate + (across * side + axis * 0.3f) * offset,
+      candidate - (across * side + axis * 0.3f) * offset, candidate + axis * offset,
+      candidate - axis * offset, candidate + (axis + across * side) * offset,
+      candidate - (axis - across * side) * offset, candidate + (axis - across * side) * offset,
+      candidate - (axis + across * side) * offset, cell.center};
+    for (const auto position : positions) {
+      if (!fits(cell, position, radius)) continue;
+      const auto clear = [&](const std::vector<LocalSegment>& segments, float margin) {
+        const auto clearance = radius + margin;
+        return std::none_of(segments.begin(), segments.end(), [&](const auto& segment) {
+          return distanceSquared(position, segment) < clearance * clearance;
+        });
+      };
+      if (!clear(streets, 0.67f) || !clear(waterways, 1.3f)) continue;
+      if (site == LocalSite::Mill && distanceSquared(position, *millBank) > (radius + 3.f) * (radius + 3.f)) {
+        continue;
+      }
+      if (std::any_of(occupied.begin(), occupied.end(), [&](const SitePlot& plot) {
+            const auto separation = radius + plot.radius + 0.1f;
+            return (plot.center - position).lengthSquared() < separation * separation;
+          })) continue;
+      const RoadCrossing* feeder = nullptr;
+      float distance = std::numeric_limits<float>::max();
+      for (const auto& road : cell.roadCrossings) {
+        const auto join = project(position, {cell.center, road.position});
+        const auto candidateDistance = (position - join).lengthSquared();
+        if (candidateDistance < distance) {
+          feeder = &road;
+          distance = candidateDistance;
+        }
+      }
+      const auto access = cell.center;
+      if (feeder && (site == LocalSite::Farm || site == LocalSite::Inn || site == LocalSite::Mill) &&
+          crossesWater(access, position, waterways)) continue;
+      const bool faceWater = site == LocalSite::Mill && across.dot(coast - position) < 0.f;
+      drawSite({mesh, position, faceWater ? -axis : axis, scale}, site);
+      if ((feeder && !cell.townPlan) || (shore && (feeder || cell.landing))) {
+        const auto entrance = position + unit(access - position) * (radius * 0.48f);
+        const unsigned traffic = feeder ? feeder->traffic : 0;
+        drawTrack(mesh, access, entrance, traffic, waterways);
+        if (shore && site != LocalSite::Lighthouse) {
+          drawTrack(mesh, position + unit(coast - position) * (radius * 0.48f), coast, traffic, waterways);
+        }
+      }
+      if (shore && (feeder || cell.landing)) {
+        drawDocks(mesh, cell, site, *shore, coast, scale);
+        if (site != LocalSite::Lighthouse && (position - coast).lengthSquared() > 0.01f) {
+          mesh.features.push_back({cell.parent, site, 1, coast, scale * 0.85f, cell.siteName});
+        }
+      }
+      mesh.features.push_back({cell.parent, site, 0, position, radius,
+                               cell.site == site ? cell.siteName : std::string{}});
+      return SitePlot{position, radius};
+    }
+  }
+  return std::nullopt;
+}

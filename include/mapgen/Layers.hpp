@@ -16,6 +16,7 @@ public:
   sf::Shader* maskShader = nullptr;
 
   void clear();
+  void drawGeometry(sf::RenderTarget& target) const;
   void addMesh(std::vector<sf::Vertex> vertices, const sf::Texture* texture = nullptr,
                sf::PrimitiveType primitive = sf::PrimitiveType::Triangles);
 
@@ -29,7 +30,6 @@ private:
     std::unique_ptr<sf::VertexBuffer> buffer;
   };
 
-  void drawGeometry(sf::RenderTarget& target) const;
   std::vector<Batch> batches;
   sf::RenderTexture filtered;
 };

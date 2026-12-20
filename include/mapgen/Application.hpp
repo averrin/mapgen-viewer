@@ -14,6 +14,7 @@
 
 #include "mapgen/Administration.hpp"
 #include "mapgen/MapCamera.hpp"
+#include "mapgen/LocalDetail.hpp"
 
 #include "mapgen/Progress.hpp"
 
@@ -72,6 +73,8 @@ private:
   bool lock = false;
   Region* hoveredRegion = nullptr;
   Region* lockedRegion = nullptr;
+  std::optional<LocalFeature> lockedFeature;
+  std::optional<LocalFeature> hoveredFeature;
   Region* rulerRegion = nullptr;
   const void* inspectedGroup = nullptr;
   MapDetail inspectedDetail = MapDetail::Regional;

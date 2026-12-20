@@ -23,7 +23,7 @@ Walker::Walker(const std::vector<sf::Vector2f>& route, bool reverse) {
   }
 }
 
-void Walker::advance(float seconds) {
+void Walker::advance(float seconds, float speed) {
   if (path.size() < 2) {
     if (!path.empty()) {
       shape.setPosition(path.front().position);
@@ -31,7 +31,6 @@ void Walker::advance(float seconds) {
     return;
   }
 
-  constexpr float speed = 42.f;
   const float length = path.back().distance;
   progress = std::fmod(progress + speed * seconds, 2.f * length);
   const float distance = progress > length ? 2.f * length - progress : progress;
