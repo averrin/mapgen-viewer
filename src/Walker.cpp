@@ -1,65 +1,47 @@
 #include "mapgen/Walker.hpp"
-#include "mapgen/City.hpp"
-#include "mapgen/MapGenerator.hpp"
-#include "mapgen/utils.hpp"
-#include <SFML/Graphics.hpp>
-#include <random>
 
-template <typename Iter>
-Iter Walker::select_randomly(Iter start, Iter end) {
-  std::uniform_int_distribution<> dis(0, std::distance(start, end) - 1);
-  std::random_device gen;
-  std::advance(start, dis(gen));
-  return start;
-}
+#include <algorithm>
+#include <cmath>
 
-Walker::Walker(City *c, MapGenerator *m) : mapgen(m) {
+Walker::Walker(const std::vector<sf::Vector2f>& route, bool reverse) {
+  path.reserve(route.size());
+  for (const auto position : route) {
+    const float distance = path.empty() ? 0.f :
+        path.back().distance + (position - path.back().position).length();
+    if (path.empty() || distance > path.back().distance) {
+      path.push_back({position, distance});
+    }
+  }
 
-  // road = *mapgen->select_randomly(s->roads.begin(), s->roads.end());
-  reverse = rand() % 2 == 0;
-  shape = new sf::CircleShape(3);
-  shape->setFillColor(sf::Color(225,225,190));
-  shape->setOutlineColor(sf::Color::Black);
-  shape->setOutlineThickness(1);
-  road = *select_randomly(c->roads.begin(), c->roads.end());
-  reverse = road->regions.back()->city == c;
-  if (reverse) {
-    // step = road->spline->getInterpolatedPositionCount() - 1;
+  shape.setOrigin({shape.getRadius(), shape.getRadius()});
+  shape.setFillColor(sf::Color(225, 225, 190));
+  shape.setOutlineColor(sf::Color(40, 32, 24));
+  shape.setOutlineThickness(0.85f);
+  if (!path.empty()) {
+    progress = path.back().distance * (reverse ? 1.65f : 0.35f);
+    advance(0.f);
   }
 }
 
-Road* Walker::getNextRoad() {
-  City* c;
-  if (!reverse) {
-    c = road->regions.back()->city;
-  } else {
-    c = road->regions.front()->city;
+void Walker::advance(float seconds) {
+  if (path.size() < 2) {
+    if (!path.empty()) {
+      shape.setPosition(path.front().position);
+    }
+    return;
   }
-  if (c == nullptr) {
-    mg::warn("city", "nullptr");
-  } else if (c->roads.size() == 0) {
-    mg::warn(c->typeName, "without roads");
-  }
-  road = *select_randomly(c->roads.begin(), c->roads.end());
-  reverse = road->regions.back()->city == c;
-  if (reverse) {
-    // step = road->spline->getInterpolatedPositionCount() - 1;
-  } else {
-    step = 0;
-  }
-  return road;
-}
 
-//TODO: fix road->spline
-void Walker::tick() {
-//   if ((step == road->spline->getInterpolatedPositionCount() && !reverse) || (step == 0 && reverse)) {
-//     getNextRoad();
-//   }
-//   auto p = road->spline->getInterpolatedPosition(step);
-//   shape->setPosition(sf::Vector2f(p.x - 1.5, p.y - 1.5));
-//   if (!reverse) {
-//     step++;
-//   } else {
-//     step--;
-//   }
+  constexpr float speed = 42.f;
+  const float length = path.back().distance;
+  progress = std::fmod(progress + speed * seconds, 2.f * length);
+  const float distance = progress > length ? 2.f * length - progress : progress;
+  const auto end = std::lower_bound(path.begin() + 1, path.end(), distance,
+      [](const Waypoint& point, float value) { return point.distance < value; });
+  if (end == path.end()) {
+    shape.setPosition(path.back().position);
+    return;
+  }
+  const auto& start = *(end - 1);
+  const float amount = (distance - start.distance) / (end->distance - start.distance);
+  shape.setPosition(start.position + (end->position - start.position) * amount);
 }

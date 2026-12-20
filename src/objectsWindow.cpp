@@ -1,5 +1,6 @@
 #ifndef OBJW_CPP_
 #define OBJW_CPP_
+#include "mapgen/Administration.hpp"
 #include "mapgen/MapGenerator.hpp"
 #include "mapgen/Region.hpp"
 #include "mapgen/ObjectsWindow.hpp"
@@ -7,96 +8,57 @@
 #include <SFML/Graphics/RenderWindow.hpp>
 #include <imgui.h>
 
-ObjectsWindow::ObjectsWindow(sf::RenderWindow * w, MapGenerator* m) : window(w), mapgen(m){}
+ObjectsWindow::ObjectsWindow(MapGenerator* m, const Administration& divisions)
+    : mapgen(m), administration(divisions) {}
 
 template <typename T>
-void ObjectsWindow::listObjects(std::vector<T *> objects, std::vector<bool> *mask,
-                 std::string title, selectedFunc<T> selected,
-                 openedFunc<T> opened, titleFunc<T> getTitle) {
-  int n = int(objects.size());
-  bool maskInited = true;
-  if (int(mask->size()) < n) {
-    maskInited = false;
-    mask->reserve(n);
-  }
-
-  char t[100];
-  sprintf(t, "%s (%%d)", title.c_str());
-  if (ImGui::TreeNode((void *)(intptr_t)n, t, n)) {
-    int node_clicked = -1;
+void ObjectsWindow::listObjects(const std::vector<T*>& objects, std::vector<bool>& mask,
+                                const char* title, selectedFunc<T> selected,
+                                openedFunc<T> opened, titleFunc<T> getTitle) {
+  mask.resize(objects.size());
+  ImGui::PushID(title);
+  if (ImGui::TreeNode("heading", "%s (%zu)", title, objects.size())) {
     ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, ImGui::GetFontSize() * 3);
-    int i = 0;
-    for (auto obj : objects) {
-      if (!maskInited) {
-        mask->push_back(false);
-      }
+    for (std::size_t i = 0; i < objects.size(); ++i) {
+      auto* object = objects[i];
+      if (mask[i]) selected(object);
+      const ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow |
+          ImGuiTreeNodeFlags_OpenOnDoubleClick | (mask[i] ? ImGuiTreeNodeFlags_Selected : 0);
 
-      if (mask->at(i)) {
-        selected(obj);
-      }
-      ImGuiTreeNodeFlags node_flags =
-          ImGuiTreeNodeFlags_OpenOnArrow |
-          ImGuiTreeNodeFlags_OpenOnDoubleClick |
-          (mask->at(i) ? ImGuiTreeNodeFlags_Selected : 0);
-
-      bool node_open = ImGui::TreeNodeEx((void *)(intptr_t)i, node_flags,
-                                         getTitle(obj).c_str(), i);
-      if (ImGui::IsItemClicked()) {
-        node_clicked = i;
-      }
-      if (node_open) {
-        opened(obj);
+      ImGui::PushID(static_cast<int>(i));
+      const bool nodeOpen = ImGui::TreeNodeEx("item", flags, "%s", getTitle(object).c_str());
+      if (ImGui::IsItemClicked()) mask[i] = !mask[i];
+      if (nodeOpen) {
+        opened(object);
         ImGui::TreePop();
       }
-      i++;
-    }
-
-    if (node_clicked != -1) {
-      mask->at(node_clicked) = !mask->at(node_clicked);
+      ImGui::PopID();
     }
     ImGui::PopStyleVar();
     ImGui::TreePop();
   }
+  ImGui::PopID();
 }
 
-void ObjectsWindow::higlightCluster(Cluster *cluster) {
-  for (auto region : cluster->regions) {
-    sf::ConvexShape polygon;
-    PointList points = region->getPoints();
-    polygon.setPointCount(points.size());
-    int n = 0;
-    for (PointList::iterator it2 = points.begin(); it2 < points.end();
-         it2++, n++) {
-      sf::Vector2<double> *p = points[n];
-      polygon.setPoint(n, sf::Vector2f(p->x, p->y));
+void ObjectsWindow::highlightRegions(const std::vector<Region*>& regions, sf::Color color) {
+  for (auto* region : regions) {
+    const auto points = region->getPoints();
+    sf::ConvexShape polygon(points.size());
+    for (std::size_t i = 0; i < points.size(); ++i) {
+      polygon.setPoint(i, sf::Vector2f(*points[i]));
     }
-    sf::Color col = sf::Color(255, 70, 100);
-    col.a = 150;
-    polygon.setFillColor(col);
-    polygon.setOutlineColor(col);
-    polygon.setOutlineThickness(1);
-    objectPolygons.push_back(polygon);
+    polygon.setFillColor(color);
+    polygon.setOutlineColor(color);
+    polygon.setOutlineThickness(1.f);
+    objectPolygons.push_back(std::move(polygon));
   }
 }
 
-void ObjectsWindow::higlightLocation(Location *location) {
-  auto regions = location->region->neighbors;
-  for (auto region : regions) {
-    sf::ConvexShape polygon;
-    PointList points = region->getPoints();
-    polygon.setPointCount(points.size());
-    int n = 0;
-    for (PointList::iterator it2 = points.begin(); it2 < points.end();
-         it2++, n++) {
-      sf::Vector2<double> *p = points[n];
-      polygon.setPoint(n, sf::Vector2f(p->x, p->y));
-    }
-    sf::Color col = sf::Color(255, 70, 0);
-    col.a = 100;
-    polygon.setFillColor(col);
-    polygon.setOutlineColor(col);
-    polygon.setOutlineThickness(1);
-    objectPolygons.push_back(polygon);
+void ObjectsWindow::highlightLocation(const Location* location) {
+  if (location->type == FARMSTEAD || location->type == INN) {
+    highlightRegions({location->region}, sf::Color(251, 204, 100, 150));
+  } else {
+    highlightRegions(location->region->neighbors, sf::Color(255, 70, 0, 100));
   }
 }
 
@@ -104,9 +66,9 @@ void ObjectsWindow::draw() {
   objectPolygons.clear();
 
   listObjects<MegaCluster>(
-      mapgen->map->megaClusters, &mega_selection_mask, "MegaClusters",
+      mapgen->map->megaClusters, mega_selection_mask, "MegaClusters",
       (selectedFunc<MegaCluster>)[&](MegaCluster * cluster) {
-        higlightCluster(cluster);
+        highlightRegions(cluster->regions, sf::Color(255, 70, 100, 150));
       },
       (openedFunc<MegaCluster>)[&](MegaCluster * cluster) {
         ImGui::Text("Regions: %zu", cluster->regions.size());
@@ -119,9 +81,9 @@ void ObjectsWindow::draw() {
       });
 
   listObjects<StateCluster>(
-                           mapgen->map->stateClusters, &mega_selection_mask, "StateClusters",
+                           mapgen->map->stateClusters, state_selection_mask, "StateClusters",
                            (selectedFunc<StateCluster>)[&](StateCluster * cluster) {
-                             higlightCluster(cluster);
+                             highlightRegions(cluster->regions, sf::Color(255, 70, 100, 150));
                            },
                            (openedFunc<StateCluster>)[&](StateCluster * cluster) {
                              ImGui::Text("Regions: %zu", cluster->regions.size());
@@ -135,10 +97,24 @@ void ObjectsWindow::draw() {
                              return std::string(t);
                            });
 
+  std::vector<const Province*> provinces;
+  provinces.reserve(administration.provinces().size());
+  for (const auto& province : administration.provinces()) provinces.push_back(&province);
+  listObjects<const Province>(
+      provinces, province_selection_mask, "Provinces",
+      [&](const Province* province) {
+        highlightRegions(province->regions, sf::Color(251, 204, 100, 125));
+      },
+      [](const Province* province) {
+        ImGui::Text("Country: %s", province->state->name.c_str());
+        ImGui::Text("Cells: %zu", province->regions.size());
+      },
+      [](const Province* province) { return province->name; });
+
   listObjects<Cluster>(
-      mapgen->map->clusters, &selection_mask, "Clusters",
+      mapgen->map->clusters, selection_mask, "Clusters",
       (selectedFunc<Cluster>)[&](Cluster * cluster) {
-        higlightCluster(cluster);
+        highlightRegions(cluster->regions, sf::Color(255, 70, 100, 150));
       },
       (openedFunc<Cluster>)[&](Cluster * cluster) {
         if (cluster->megaCluster != nullptr) {
@@ -154,62 +130,42 @@ void ObjectsWindow::draw() {
         }
 
       },
-      (titleFunc<Cluster>)[&](Cluster * cluster) {
-        char t[100];
-        sprintf(t, "%s [%s] (%%d)", cluster->biom.name.c_str(),
-                cluster->name.c_str());
-
-        return std::string(t);
+      (titleFunc<Cluster>)[&](Cluster* cluster) {
+        return cluster->biom.name + " [" + cluster->name + "] (" +
+            std::to_string(cluster->regions.size()) + ")";
       });
 
   // TODO: fix river edition
-  listObjects<River>(mapgen->map->rivers, &rivers_selection_mask, "Rivers",
-                     (selectedFunc<River>)[&](River * river) {
-                       for (auto region : river->regions) {
-                         sf::ConvexShape polygon;
-                         PointList points = region->getPoints();
-                         polygon.setPointCount(points.size());
-                         int n = 0;
-                         for (PointList::iterator it2 = points.begin();
-                              it2 < points.end(); it2++, n++) {
-                           sf::Vector2<double> *p = points[n];
-                           polygon.setPoint(n, sf::Vector2f(p->x, p->y));
-                         }
-                         sf::Color col = sf::Color(255, 70, 100);
-                         col.a = 150;
-                         polygon.setFillColor(col);
-                         polygon.setOutlineColor(col);
-                         polygon.setOutlineThickness(1);
-                         objectPolygons.push_back(polygon);
-                       }
+  listObjects<River>(mapgen->map->rivers, rivers_selection_mask, "Rivers",
+                     (selectedFunc<River>)[&](River* river) {
+                       highlightRegions(river->regions, sf::Color(255, 70, 100, 150));
                      },
                      (openedFunc<River>)[&](River * river) {
                        ImGui::Text("Name: %s", river->name.c_str());
-                       ImGui::Columns(3, "cells");
-                       ImGui::Separator();
-                       ImGui::Text("x");
-                       ImGui::NextColumn();
-                       ImGui::Text("y");
-                       ImGui::NextColumn();
-                       ImGui::Text(" ");
-                       ImGui::NextColumn();
-                       ImGui::Separator();
+                       if (ImGui::BeginTable("River points", 3, ImGuiTableFlags_RowBg)) {
+                         ImGui::TableSetupColumn("X");
+                         ImGui::TableSetupColumn("Y");
+                         ImGui::TableSetupColumn("Action");
+                         ImGui::TableHeadersRow();
 
-                       for (int pi = 0; pi < int(river->points->size()); pi++) {
-                         Point p = (*river->points)[pi];
-                         ImGui::Text("%f", p->x);
-                         ImGui::NextColumn();
-                         ImGui::Text("%f", p->y);
-                         ImGui::NextColumn();
-                         // ImGui::Text("%f", 0.f); ImGui::NextColumn();
-                         char bn[30];
-                         sprintf(bn, "del %p", p);
-                         if (ImGui::Button(bn)) {
-                           river->points->erase(river->points->begin() + pi);
+                         auto& points = *river->points;
+                         for (auto point = points.begin(); point != points.end();) {
+                           ImGui::PushID(*point);
+                           ImGui::TableNextRow();
+                           ImGui::TableNextColumn();
+                           ImGui::Text("%.2f", (*point)->x);
+                           ImGui::TableNextColumn();
+                           ImGui::Text("%.2f", (*point)->y);
+                           ImGui::TableNextColumn();
+                           if (ImGui::SmallButton("Remove")) {
+                             point = points.erase(point);
+                           } else {
+                             ++point;
+                           }
+                           ImGui::PopID();
                          }
-                         ImGui::NextColumn();
+                         ImGui::EndTable();
                        }
-                       ImGui::Columns(1);
                      },
                      (titleFunc<River>)[&](River * river) {
                        auto n = int(river->points->size());
@@ -219,9 +175,9 @@ void ObjectsWindow::draw() {
                        return std::string(t);
                      });
 
-  listObjects<City>(mapgen->map->cities, &cities_selection_mask, "Cities",
+  listObjects<City>(mapgen->map->cities, cities_selection_mask, "Cities",
                     (selectedFunc<City>)[&](City * city) {
-                      higlightLocation(city);
+                      highlightRegions(city->builtUp, sf::Color(251, 204, 100, 150));
                     },
                     (openedFunc<City>)[&](City * city) {
                       ImGui::Text("Name: %s", city->name.c_str());
@@ -229,6 +185,8 @@ void ObjectsWindow::draw() {
                       ImGui::Text("Trade: %d", city->region->traffic);
 
                       ImGui::Text("Population: %d", city->population);
+                      ImGui::Text("Urban cells: %zu", city->builtUp.size());
+                      if (city->region->fishery > 0.f) ImGui::Text("Fishing: %.0f%%", city->region->fishery * 100.f);
                       ImGui::Text("Wealth: %f", city->wealth);
                     },
                     (titleFunc<City>)[&](City * city) {
@@ -239,9 +197,9 @@ void ObjectsWindow::draw() {
                     });
 
   listObjects<Location>(
-      mapgen->map->locations, &location_selection_mask, "Locations",
+      mapgen->map->locations, location_selection_mask, "Locations",
       (selectedFunc<Location>)[&](Location * city) {
-        higlightLocation(city);
+        highlightLocation(city);
       },
       (openedFunc<Location>)[&](Location * city) {
         ImGui::Text("Name: %s", city->name.c_str());

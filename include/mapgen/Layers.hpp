@@ -1,46 +1,48 @@
-#ifndef LAYERS_H_
-#define LAYERS_H_
+#pragma once
+
+#include <memory>
+#include <string>
+#include <vector>
 
 #include <SFML/Graphics.hpp>
 
-class Layer : public sf::Drawable {
+class Layer {
 public:
-  Layer(std::string name);
-  bool needUpdate = true;
+  explicit Layer(std::string name);
   bool enabled = true;
-  bool damaged = true;
-  std::string name = "";
-  std::vector<sf::Drawable*> shapes;
+  std::string name;
   sf::Shader* shader = nullptr;
-  void clear();
-  void add(sf::Drawable* shape);
-  void update(sf::RenderWindow* w);
   Layer* mask = nullptr;
-  sf::Shader* shader_mask;
-  sf::RenderTexture* cache = nullptr;
-  bool direct = false;
+  sf::Shader* maskShader = nullptr;
+
+  void clear();
+  void addMesh(std::vector<sf::Vertex> vertices, const sf::Texture* texture = nullptr,
+               sf::PrimitiveType primitive = sf::PrimitiveType::Triangles);
 
 private:
-	virtual void draw(sf::RenderTarget& target, sf::RenderStates states) const;
+  friend class LayersManager;
+
+  struct Batch {
+    const sf::Texture* texture = nullptr;
+    sf::PrimitiveType primitive = sf::PrimitiveType::Triangles;
+    std::vector<sf::Vertex> vertices;
+    std::unique_ptr<sf::VertexBuffer> buffer;
+  };
+
+  void drawGeometry(sf::RenderTarget& target) const;
+  std::vector<Batch> batches;
+  sf::RenderTexture filtered;
 };
 
-class LayersManager : public sf::Drawable {
-private:
-  sf::RenderWindow* window;
-  Layer* addLayer(std::string name);
-	virtual void draw(sf::RenderTarget& target, sf::RenderStates states) const;
-  sf::Shader* shader_mask;
-
+class LayersManager {
 public:
-  LayersManager(sf::RenderWindow* w, sf::Shader* shader_mask);
-  std::vector<Layer*> layers;
+  void clear();
+  Layer* getLayer(const std::string& name);
+  bool prepareEffects(sf::Vector2u size, const sf::View& view);
+  void draw(sf::RenderTarget& target, const sf::Transform* effectPosition = nullptr) const;
 
-  Layer* getLayer(std::string name);
-  void setLayerEnabled(std::string name, bool enabled);
-  void setShader(std::string name, sf::Shader* shader);
-  void setMask(std::string name, Layer* mask);
-
-  void invalidateLayer(std::string name);
+private:
+  std::vector<std::unique_ptr<Layer>> layers;
+  sf::RenderTexture scratch;
+  sf::RenderTexture maskTexture;
 };
-
-#endif

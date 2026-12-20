@@ -1,10 +1,9 @@
 #include <map>
 #include <memory>
-#include <thread>
 #include <vector>
 #include <cmath>
+#include <cstdint>
 #include <chrono>
-#include <fmt/format.h>
 
 #include <SFML/Graphics.hpp>
 #include <SFML/Graphics/RenderWindow.hpp>
@@ -12,39 +11,23 @@
 #include <SFML/System/Clock.hpp>
 #include <SFML/Window/Event.hpp>
 
-#include "../MapgenConfig.h"
-#include "SelbaWard/SelbaWard.hpp"
+#include "mapgen/Administration.hpp"
 #include "mapgen/Biom.hpp"
 #include "mapgen/Layers.hpp"
 #include "mapgen/MapGenerator.hpp"
 #include "mapgen/Painter.hpp"
 #include "mapgen/utils.hpp"
 #include "mapgen/hslColor.hpp"
-#include "rang.hpp"
+#include "mapgen/TerrainMesh.hpp"
+#include "mapgen/RoadMesh.hpp"
 
-#include <experimental/filesystem>
-namespace fs = std::experimental::filesystem;
+#include <stdexcept>
+#include <set>
+#include <unordered_map>
 
-  // TODO: rewrite this horror
-  std::string get_selfpath() {
-    int bl;
-#ifdef _WIN32
-    char buff[MAX_PATH];
-    GetModuleFileName(NULL, buff, sizeof(buff));
-#else
-    char buff[PATH_MAX];
-    ssize_t len = ::readlink("/proc/self/exe", buff, sizeof(buff) - 1);
-    if (len != -1) {
-      buff[len] = '\0';
-    }
-#endif
-    auto path = fs::path(buff);
-    std::cout << path << std::endl;
-    return path.parent_path().string();
-  }
+namespace fs = std::filesystem;
 
-
-std::map<Biom, sf::Color> biomColors = {
+const std::map<Biom, sf::Color> biomColors = {
     {biom::ABYSS, sf::Color(23, 23, 40)},
     {biom::DEEP, sf::Color(39, 39, 70)},
     {biom::SHALLOW, sf::Color(51, 51, 91)},
@@ -66,914 +49,729 @@ std::map<Biom, sf::Color> biomColors = {
     {biom::MARK2, sf::Color::White},
 };
 
-std::map<std::string, sf::Color> stateColors = {
+const std::map<std::string, sf::Color> stateColors = {
     {"Blue empire", sf::Color(70, 70, 170)},
     {"Red lands", sf::Color(170, 70, 70)},
+    {"Jade marches", sf::Color(62, 132, 85)},
+    {"Golden reaches", sf::Color(178, 127, 43)},
 };
 
-std::map<Road*, sw::Spline*> splines = {};
+namespace {
 
-
-inline bool ends_with(std::string const &value, std::string const &ending) {
-  if (ending.size() > value.size())
-    return false;
-  return std::equal(ending.rbegin(), ending.rend(), value.rbegin());
+void appendStrip(std::vector<sf::Vertex>& batch, const sw::Spline& spline) {
+  const auto& strip = spline.getThickVertices();
+  if (strip.size() < 4) return;
+  if (!batch.empty()) {
+    // Each spline has an even number of vertices. Join strips with degenerate triangles.
+    batch.push_back(batch.back());
+    batch.push_back(strip.front());
+  }
+  batch.insert(batch.end(), strip.begin(), strip.end());
 }
 
-// TODO: move ints to utils.cpp
-template <typename T> using filterFunc = std::function<bool(T *)>;
-template <typename T> using sortFunc = std::function<bool(T *, T *)>;
-
-template <typename T>
-std::vector<T *> filterObjects(std::vector<T *> regions, filterFunc<T> filter,
-                               sortFunc<T> sort) {
-  std::vector<T *> places;
-
-  std::copy_if(regions.begin(), regions.end(), std::back_inserter(places),
-               filter);
-  std::sort(places.begin(), places.end(), sort);
-  return places;
+std::uint8_t channel(float value) {
+  return static_cast<std::uint8_t>(std::clamp(value, 0.f, 255.f));
 }
 
-  // TODO: use map instead mapgen
-  Painter::Painter(sf::RenderWindow *w, MapGenerator *m, std::string v)
-      : window(w), mapgen(m), VERSION(v) {
+} // namespace
 
-    auto dir = get_selfpath();
-    char path[100];
-    sprintf(path, "%s/font.ttf", dir.c_str());
-    // mg::info("Loading font:", path.string());
-    sffont.loadFromFile(sf::String(path));
-    loadImages();
-    initProgressBar();
-
-    sf::Vector2u windowSize = window->getSize();
-    cachedMap.create(windowSize.x, windowSize.y);
-
-    bgColor = sf::Color(23, 23, 23);
-    window->clear(bgColor);
-
-    char spath[100];
-    sprintf(spath, "%s/blur.frag", dir.c_str());
-
-    if(shader_blur.loadFromFile(spath, sf::Shader::Type::Fragment)) {
-      fmt::print("Blur shader loaded\n");
+  Painter::Painter(sf::RenderWindow *w, MapGenerator *m, const Administration& divisions,
+                   std::string version,
+                   const fs::path& assets, float scale)
+      : sffont(assets / "font.ttf"), window(w), mapgen(m), administration(divisions),
+        watermark(sffont, "Mapgen [" + version + "] by Averrin",
+                  static_cast<unsigned>(13.f * scale)), uiScale(scale) {
+    watermark.setFillColor(sf::Color::White);
+    watermark.setOutlineColor(bgColor);
+    watermark.setOutlineThickness(1.f);
+    loadImages(assets / "images");
+    if (!shader_blur.loadFromFile(assets / "blur.frag", sf::Shader::Type::Fragment) ||
+        !shader_mask.loadFromFile(assets / "mask.frag", sf::Shader::Type::Fragment)) {
+      throw std::runtime_error("Could not load the MapGen layer shaders");
     }
-    shader_blur.setUniform("blur_radius", 0.004f);
-    shader_lesser_blur.loadFromFile(spath, sf::Shader::Type::Fragment);
-    shader_lesser_blur.setUniform("blur_radius", 0.002f);
-    // shader_blur.setParameter("blur_radius", 0.004f);
-    sprintf(spath, "%s/mask.frag", dir.c_str());
-    if(shader_mask.loadFromFile(spath, sf::Shader::Type::Fragment)) {
-      fmt::print("Mask shader loaded\n ");
-    }
-
-    layers = new LayersManager(window, &shader_mask);
-  };
-
-  void Painter::initProgressBar() {
-    progressBar.setShowBackgroundAndFrame(true);
-    progressBar.setSize(sf::Vector2f(400, 10));
-    progressBar.setPosition(
-        (sf::Vector2f(window->getSize()) - progressBar.getSize()) / 2.f);
+    shader_blur.setUniform("texture", sf::Shader::CurrentTexture);
+    shader_mask.setUniform("texture", sf::Shader::CurrentTexture);
   }
 
-  void Painter::loadImages() {
-    std::map<LocationType, std::string> iconMap = {
-        {CAPITAL, "castle"}, {PORT, "docks"},  {MINE, "mine"},
-        {AGRO, "farm"},      {TRADE, "trade"}, {LIGHTHOUSE, "lighthouse"},
-        {CAVE, "cave"},      {FORT, "fort"}};
-
-    auto dir = get_selfpath();
-    char path[100];
-
-    sprintf(path, "%s/images", dir.c_str());
-    for (auto &d : fs::directory_iterator(path)) {
-      fs::path path = d.path();
-      if (!ends_with(path.string(), ".png")) {
-        continue;
-      }
-      sf::Texture *icon = new sf::Texture();
-      mg::info("Loading image:", path);
-      icon->loadFromFile(path.string());
-      icon->setSmooth(true);
-      images[path.stem().string()] = icon;
+  void Painter::loadImages(const fs::path& directory) {
+    for (const char* name : {"tt", "st", "snow", "pt"}) {
+      auto [image, inserted] = images.try_emplace(name, directory / (std::string(name) + ".png"));
+      image->second.setSmooth(true);
     }
 
-    for (auto pair : iconMap) {
-      locationIcons.insert(std::make_pair(pair.first, images[pair.second]));
+    const std::pair<LocationType, const char*> icons[] = {
+        {CAPITAL, "castle"}, {PORT, "docks"}, {MINE, "mine"},
+        {AGRO, "farm"}, {TRADE, "trade"}, {LIGHTHOUSE, "lighthouse"},
+        {CAVE, "cave"}, {FORT, "fort"}, {FISHERY, "ship"},
+        {FARMSTEAD, "farm"}, {INN, "town"}};
+    std::vector<std::pair<LocationType, sf::Image>> tiles;
+    sf::Vector2u atlasSize{0, 0};
+    for (const auto& [type, name] : icons) {
+      sf::Image tile(directory / (std::string(name) + ".png"));
+      const auto size = tile.getSize();
+      atlasSize.x += size.x + 2;
+      atlasSize.y = std::max(atlasSize.y, size.y + 2);
+      tiles.emplace_back(type, std::move(tile));
+    }
+    sf::Image atlas(atlasSize, sf::Color::Transparent);
+    unsigned offset = 1;
+    for (const auto& [type, tile] : tiles) {
+      if (!atlas.copy(tile, {offset, 1})) {
+        throw std::runtime_error("Could not assemble the landmark atlas");
+      }
+      const auto size = tile.getSize();
+      iconTiles.emplace(type, sf::IntRect({static_cast<int>(offset), 1}, sf::Vector2i(size)));
+      offset += size.x + 2;
+    }
+    if (!iconAtlas.loadFromImage(atlas)) {
+      throw std::runtime_error("Could not load the landmark atlas");
+    }
+    iconAtlas.setSmooth(false);
+  }
+
+  void Painter::resetMap(sf::Vector2u size) {
+    camera.resize(window->getSize());
+    camera.reset(size);
+    window->setView(camera.view());
+    inspection.clear();
+    resetRoutes();
+  }
+
+  void Painter::resetRoutes() {
+    walkers.clear();
+    invalidate();
+  }
+
+  void Painter::invalidate() { needUpdate = true; }
+
+  void Painter::cameraChanged(MapDetail previous) {
+    window->setView(camera.view());
+    navigation.restart();
+    viewDirty = true;
+    if (camera.detail() != previous) {
+      invalidate();
     }
   }
 
-  void Painter::invalidate(bool force) {
-    needUpdate = true;
-    if (force) {
-      for (auto l : layers->layers) {
-        l->damaged = true;
+  void Painter::resizeCamera() {
+    camera.resize(window->getSize());
+    cameraChanged(camera.detail());
+  }
+
+  void Painter::resetCamera() {
+    const auto previous = camera.detail();
+    if (camera.resetView()) cameraChanged(previous);
+  }
+
+  void Painter::setDetail(MapDetail level) {
+    const auto previous = camera.detail();
+    if (camera.setDetail(level)) cameraChanged(previous);
+  }
+
+  void Painter::pan(sf::Vector2f pixels) {
+    if (camera.pan(pixels)) cameraChanged(camera.detail());
+  }
+
+  void Painter::zoomAt(float steps, sf::Vector2f pixel) {
+    const auto previous = camera.detail();
+    if (camera.zoomAt(steps, pixel)) cameraChanged(previous);
+  }
+
+  void Painter::setInspection(const std::vector<Region*>& regions) {
+    inspection.clear();
+    const sf::Color fill(245, 220, 130, 58);
+    for (auto* region : regions) {
+      const auto points = region->getPoints();
+      for (std::size_t i = 0; i < points.size(); ++i) {
+        inspection.append({sf::Vector2f(*region->site), fill});
+        inspection.append({sf::Vector2f(*points[i]), fill});
+        inspection.append({sf::Vector2f(*points[(i + 1) % points.size()]), fill});
       }
     }
   }
 
-  void Painter::fade() {
-    sf::RectangleShape rectangle;
-    rectangle.setSize(sf::Vector2f(window->getSize().x, window->getSize().y));
-    auto color = sf::Color::Black;
-    color.a = 150;
-    rectangle.setFillColor(color);
-    rectangle.setPosition(0, 0);
-
-    window->draw(rectangle);
-  }
-
-  void Painter::drawLoading() {
-
-#ifndef _WIN32
-    window->clear();
-#endif
-
-    const float frame{clock.restart().asSeconds() * 0.3f};
-    const float target{isIncreasing ? progressBar.getRatio() + frame
-                                    : progressBar.getRatio() - frame};
-    if (target < 0.f)
-      isIncreasing = true;
-    else if (target > 1.f)
-      isIncreasing = false;
-    progressBar.setRatio(target);
-    window->draw(progressBar);
-
-    sf::RectangleShape bg;
-    bg.setSize(sf::Vector2f(420, 40));
-    bg.setFillColor(sf::Color::Black);
-    bg.setOutlineColor(sf::Color::White);
-    bg.setOutlineThickness(1);
-    auto middle = (sf::Vector2f(window->getSize()) - bg.getSize()) / 2.f;
-    bg.setPosition(sf::Vector2f(middle.x, middle.y + 37.f));
-    window->draw(bg);
-
-    if (mapgen->map != nullptr) {
-      sf::Text operation(mapgen->map->status, sffont);
-      operation.setCharacterSize(20);
-      operation.setFillColor(sf::Color::White);
-      // operation.setColor(sf::Color::White);
-
-      auto middle = (sf::Vector2f(window->getSize())) / 2.f;
-      operation.setPosition(sf::Vector2f(
-          middle.x - operation.getGlobalBounds().width / 2.f, middle.y + 25.f));
-      window->draw(operation);
+  void Painter::drawInspection(const Region& anchor) {
+    if (verbose || camera.detail() == MapDetail::Local) {
+      window->draw(inspection);
     }
-    window->display();
-  }
-
-
-  void Painter::drawInfo(Region *currentRegion) {
-    sf::ConvexShape selectedPolygon;
-
-    if (currentRegion != currentRegionCache) {
-      currentRegionCache = currentRegion;
-
-      infoPolygons.clear();
-      // if (currentRegion->city != nullptr && !roads) {
-      //   for (auto r : currentRegion->city->roads) {
-      //     drawRoad(r);
-      //   }
-      // }
-      PointList points = currentRegion->getPoints();
-      Cluster *cluster = currentRegion->cluster;
-
-      int i = 0;
-      for (std::vector<Region *>::iterator
-               it = cluster->megaCluster->regions.begin();
-           it < cluster->megaCluster->regions.end(); it++, i++) {
-
-        Region *region = cluster->megaCluster->regions[i];
-        sf::ConvexShape polygon;
-        PointList points = region->getPoints();
-        polygon.setPointCount(points.size());
-        int n = 0;
-        for (PointList::iterator it2 = points.begin(); it2 < points.end();
-             it2++, n++) {
-          sf::Vector2<double> *p = points[n];
-          polygon.setPoint(n, sf::Vector2f(p->x, p->y));
-        }
-        sf::Color col = sf::Color::Black;
-        col.a = 20;
-        polygon.setFillColor(col);
-        polygon.setOutlineColor(col);
-        polygon.setOutlineThickness(1);
-        infoPolygons.push_back(polygon);
-      }
-      i = 0;
-      for (std::vector<Region *>::iterator it = cluster->regions.begin();
-           it < cluster->regions.end(); it++, i++) {
-
-        Region *region = cluster->regions[i];
-        sf::ConvexShape polygon;
-        PointList points = region->getPoints();
-        polygon.setPointCount(points.size());
-        int n = 0;
-        for (PointList::iterator it2 = points.begin(); it2 < points.end();
-             it2++, n++) {
-          sf::Vector2<double> *p = points[n];
-          polygon.setPoint(n, sf::Vector2f(p->x, p->y));
-        }
-        sf::Color col = sf::Color::Red;
-        col.a = 50;
-        polygon.setFillColor(col);
-        polygon.setOutlineColor(col);
-        polygon.setOutlineThickness(1);
-        infoPolygons.push_back(polygon);
-      }
-    }
-    sf::CircleShape site(2.f);
-
-    selectedPolygon.setPointCount(int(currentRegion->getPoints().size()));
-    int pi = 0;
-    for (auto p : currentRegion->getPoints()) {
-      selectedPolygon.setPoint(
-          pi, sf::Vector2f(static_cast<float>(p->x), static_cast<float>(p->y)));
-      ++pi;
-    }
-    selectedPolygon.setFillColor(sf::Color::Transparent);
-    selectedPolygon.setOutlineColor(sf::Color::Red);
-    selectedPolygon.setOutlineThickness(2);
-    site.setFillColor(sf::Color::Red);
-    site.setPosition(static_cast<float>(currentRegion->site->x - 1),
-                     static_cast<float>(currentRegion->site->y - 1));
-
-    if (verbose) {
-      for (auto p : infoPolygons) {
-        window->draw(p);
-      }
-    }
-
-    window->draw(selectedPolygon);
-    window->draw(site);
+    const float radius = 3.f * uiScale * camera.view().getSize().x / window->getSize().x;
+    sf::CircleShape marker(radius);
+    marker.setOrigin({radius, radius});
+    marker.setPosition(sf::Vector2f(*anchor.site));
+    marker.setFillColor(sf::Color(255, 215, 130));
+    window->draw(marker);
   }
 
   void Painter::drawRivers() {
-    int rn = 0;
-    for (auto r : mapgen->map->rivers) {
-      PointList *rvr = r->points;
-      auto river = new sw::Spline();
-      river->setThickness(3);
-      int i = 0;
-      int c = rvr->size();
-      for (PointList::iterator it = rvr->begin(); it < rvr->end(); it++, i++) {
-        Point p = (*rvr)[i];
-        river->addVertex(i,
-                         {static_cast<float>(p->x), static_cast<float>(p->y)});
-        float t = float(i) / c * 2.f;
-        river->setThickness(i, t);
-        river->setColor(sf::Color(66, 66, 96, float(i) / c * 255.f));
+    std::vector<sf::Vertex> batch;
+    for (const auto* river : mapgen->map->rivers) {
+      const auto count = river->points->size();
+      if (count < 2) continue;
+      sw::Spline line;
+      line.setThickness(3.f);
+      line.setColor(sf::Color(66, 66, 96, channel(255.f * (count - 1) / count)));
+      for (std::size_t i = 0; i < count; ++i) {
+        line.addVertex(i, sf::Vector2f(*(*river->points)[i]));
+        line.setThickness(i, 2.f * i / count);
       }
-      river->setBezierInterpolation();
-      river->setInterpolationSteps(10);
-      river->smoothHandles();
-      river->update();
-      layers->getLayer("rivers")->add(river);
-      rn++;
+      line.setBezierInterpolation();
+      line.setInterpolationSteps(10);
+      line.smoothHandles();
+      line.update();
+      appendStrip(batch, line);
     }
-  }
-
-  sw::Spline* Painter::drawRoad(Road *r) {
-    sw::Spline *road = nullptr;
-    if (splines.find(r) != splines.end()) {
-      road = splines[r];
-    } else {
-      int i = 0;
-      road = new sw::Spline();
-      if (r->seaPath) {
-        road->setColor(sf::Color(120, 120, 200, 180));
-      } else {
-        road->setColor(sf::Color(70, 20, 0, 180));
-      }
-      road->setThickness(1);
-      for (auto reg : r->regions) {
-        Point p = reg->site;
-        road->addVertex(i,
-                        {static_cast<float>(p->x), static_cast<float>(p->y)});
-        if (reg->megaCluster->isLand) {
-          // road->setColor(i, sf::Color(70, 50, 0));
-          float w = std::min(3.f, 1.f + reg->traffic / 200.f);
-          road->setThickness(i, w);
-        } else {
-          // road->setColor(i, sf::Color(80, 80, 255, 180));
-          road->setThickness(i, 2);
-        }
-        i++;
-      }
-      road->setBezierInterpolation();
-      road->setInterpolationSteps(10);
-      road->smoothHandles();
-      road->update();
-      splines[r] = road;
-    }
-    layers->getLayer("roads")->add(road);
-    return road;
+    layers.getLayer("rivers")->addMesh(std::move(batch), nullptr, sf::PrimitiveType::TriangleStrip);
   }
 
   void Painter::drawRoads() {
-    for (auto p : mapgen->map->roadMap) {
+    using EdgeKey = std::pair<std::size_t, std::size_t>;
+    const auto edgeKey = [](std::size_t first, std::size_t second) -> EdgeKey {
+      return {std::min(first, second), std::max(first, second)};
+    };
 
-      if (!showSeaPathes && p.second->seaPath) continue;
-      drawRoad(p.second);
+    std::unordered_map<const Region*, std::size_t> nodeIndex;
+    std::map<EdgeKey, std::size_t> edgeIndex;
+    std::vector<RoadNode> nodes;
+    std::vector<RoadEdge> edges;
+    std::vector<const Road*> visibleRoutes;
+    const auto addNode = [&](const Region* region) {
+      const auto [entry, inserted] = nodeIndex.try_emplace(region, nodes.size());
+      if (inserted) {
+        nodes.push_back({sf::Vector2f(*region->site), region->megaCluster->isLand});
+      }
+      return entry->second;
+    };
+
+    const bool world = camera.detail() == MapDetail::World;
+    const auto major = [](const City* city) {
+      return city && (city->isCapital || city->type == PORT);
+    };
+    for (const auto& entry : mapgen->map->roadMap) {
+      const auto* route = entry.second;
+      if (!route || route->regions.size() < 2 || (!showSeaRoutes && route->seaPath)) continue;
+      const auto& regions = route->regions;
+      if (world && !route->seaPath &&
+          (!major(regions.front()->city) || !major(regions.back()->city))) continue;
+
+      visibleRoutes.push_back(route);
+      auto previous = addNode(regions.front());
+      for (std::size_t i = 1; i < regions.size(); ++i) {
+        const auto next = addNode(regions[i]);
+        const auto key = edgeKey(previous, next);
+        if (edgeIndex.try_emplace(key, edges.size()).second) {
+          edges.push_back({key.first, key.second, 0});
+        }
+        previous = next;
+      }
+    }
+
+    // Count complete simulated paths for the edges that are visible at this detail level.
+    for (const auto* route : mapgen->map->roads) {
+      auto previous = nodeIndex.end();
+      for (const auto* region : route->regions) {
+        const auto next = nodeIndex.find(region);
+        if (previous != nodeIndex.end() && next != nodeIndex.end()) {
+          const auto edge = edgeIndex.find(edgeKey(previous->second, next->second));
+          if (edge != edgeIndex.end()) ++edges[edge->second].traffic;
+        }
+        previous = next;
+      }
+    }
+
+    auto mesh = buildRoadMesh(nodes, edges);
+    layers.getLayer("roads")->addMesh(std::move(mesh.vertices));
+
+    walkers.clear();
+    if (world) return;
+    std::set<const Region*> starts;
+    for (const auto* route : visibleRoutes) {
+      const auto& regions = route->regions;
+      const auto* first = regions.front();
+      const auto* last = regions.back();
+      const bool forward = first->city && starts.insert(first).second;
+      const bool reverse = last->city && starts.insert(last).second;
+      if (!forward && !reverse) continue;
+
+      std::vector<sf::Vector2f> path{sf::Vector2f(*first->site)};
+      auto previous = nodeIndex.at(first);
+      for (std::size_t i = 1; i < regions.size(); ++i) {
+        const auto next = nodeIndex.at(regions[i]);
+        const auto key = edgeKey(previous, next);
+        const auto& centerline = mesh.centerlines[edgeIndex.at(key)];
+        if (previous == key.first) {
+          path.insert(path.end(), centerline.begin() + 1, centerline.end());
+        } else {
+          path.insert(path.end(), centerline.rbegin() + 1, centerline.rend());
+        }
+        previous = next;
+      }
+      if (forward) walkers.emplace_back(path, false);
+      if (reverse) walkers.emplace_back(path, true);
+    }
+  }
+
+  bool Painter::visible(sf::Vector2f pixel, float padding) const {
+    const auto size = sf::Vector2f(window->getSize());
+    return pixel.x >= -padding && pixel.y >= -padding &&
+           pixel.x < size.x + padding && pixel.y < size.y + padding;
+  }
+
+  void Painter::prepareAnnotations() {
+    landmarks.clear();
+    const auto& map = *mapgen->map;
+    for (const auto* region : map.regions) {
+      if (!region->location) continue;
+      const auto type = region->city && region->city->isCapital ? CAPITAL : region->location->type;
+      const auto tile = iconTiles.find(type);
+      if (tile != iconTiles.end()) {
+        landmarks.push_back({sf::Vector2f(*region->site), tile->second,
+                             type == CAPITAL || type == PORT,
+                             type == FARMSTEAD || type == INN});
+      }
+    }
+    iconVertices.reserve(landmarks.size() * 6);
+
+    cityLabels.clear();
+    cityLabels.reserve(map.cities.size());
+    for (const auto* city : map.cities) {
+      sf::Text label(sffont, city->name, static_cast<unsigned>(11.f * uiScale));
+      label.setFillColor(sf::Color(255, 255, 220));
+
+      sf::RectangleShape background({label.getLocalBounds().size.x + 8.f * uiScale,
+                                     18.f * uiScale});
+      background.setFillColor(sf::Color(50, 30, 22, 200));
+      const auto color = city->region->state ? stateColors.find(city->region->state->name)
+                                            : stateColors.end();
+      background.setOutlineColor(states && color != stateColors.end()
+          ? color->second : sf::Color(200, 200, 180, 180));
+      background.setOutlineThickness(1.f);
+      cityLabels.push_back({sf::Vector2f(*city->region->site), std::move(label),
+                            std::move(background), city->isCapital});
     }
   }
 
   void Painter::drawLabels() {
-    for (auto c : mapgen->map->cities) {
+    for (auto& city : cityLabels) {
+      if (camera.detail() == MapDetail::World && !city.capital) continue;
+      const sf::Vector2f pixel(window->mapCoordsToPixel(city.position, camera.view()));
+      if (!visible(pixel, 64.f * uiScale)) continue;
+      city.text.setPosition(pixel + sf::Vector2f(0.f, 10.f) * uiScale);
+      city.background.setPosition(pixel + sf::Vector2f(-4.f, 7.f) * uiScale);
+      window->draw(city.background);
+      window->draw(city.text);
+    }
 
-      auto bg = new sf::RectangleShape();
-      bg->setFillColor(sf::Color(50, 30, 22, 200));
-      // if (c->isCapital) {
-      if (states) {
-        bg->setOutlineColor(stateColors[c->region->state->name]);
-      } else {
-        bg->setOutlineColor(sf::Color(200, 200, 180, 180));
+    const float labelSize = camera.showsProvinces() ? 13.f : 17.f;
+    std::vector<sf::FloatRect> occupied;
+    for (const auto& [name, position] : politicalLabels) {
+      const sf::Vector2f pixel(window->mapCoordsToPixel(position, camera.view()));
+      if (!visible(pixel, 60.f * uiScale)) continue;
+      sf::Text label(sffont, name, static_cast<unsigned>(labelSize * uiScale));
+      label.setFillColor(sf::Color(255, 240, 197));
+      label.setOutlineColor(bgColor);
+      label.setOutlineThickness(2.f);
+      const auto bounds = label.getLocalBounds();
+      label.setOrigin(bounds.position + bounds.size / 2.f);
+      label.setPosition(pixel);
+      const auto screenBounds = label.getGlobalBounds();
+      if (std::any_of(occupied.begin(), occupied.end(),
+                      [&](const auto& other) { return screenBounds.findIntersection(other).has_value(); })) {
+        continue;
       }
-      bg->setOutlineThickness(1);
-
-      auto label = new sf::Text(c->name, sffont);
-      label->setCharacterSize(10);
-      label->setFillColor(sf::Color(255, 255, 220));
-      // label.setColor(sf::Color(255, 255, 220));
-      label->setPosition(
-          sf::Vector2f(c->region->site->x, c->region->site->y + 10));
-
-      bg->setSize(sf::Vector2f(label->getGlobalBounds().width + 8, 18));
-      bg->setPosition(
-          sf::Vector2f(c->region->site->x - 4, c->region->site->y + 7));
-
-      layers->getLayer("labels")->add(bg);
-      layers->getLayer("labels")->add(label);
+      occupied.push_back(screenBounds);
+      window->draw(label);
     }
   }
 
-  void Painter::drawMap() {
-    if (needUpdate) {
-      auto t0 = std::chrono::system_clock::now();
+  void Painter::rebuildLayers() {
+    layers.clear();
 
-      cachedMap.clear(sf::Color::Transparent);
+    auto* water = layers.getLayer("water");
+    water->shader = blur ? &shader_blur : nullptr;
+    layers.getLayer("landBorder")->enabled = blur;
+    auto* land = layers.getLayer("land");
+    layers.getLayer("forrest")->enabled = useTextures;
+    layers.getLayer("lakes");
+    layers.getLayer("stateAreas")->enabled = areas || camera.detail() == MapDetail::World ||
+                                              camera.showsProvinces();
+    layers.getLayer("urban")->enabled = camera.detail() != MapDetail::World;
+    auto* rivers = layers.getLayer("rivers");
+    rivers->mask = land;
+    rivers->maskShader = &shader_mask;
 
-      std::vector<std::string> order = {
-        "water", "waterClear",
-        "landBorder", "land",
-        "roads", "rivers",
-        "forrest",
-        "lakes",
+    layers.getLayer("roads")->enabled = roads;
+    layers.getLayer("heights")->enabled = heights;
+    layers.getLayer("temp")->enabled = temp;
+    layers.getLayer("hum")->enabled = hum;
+    layers.getLayer("provinceBorders")->enabled = camera.showsProvinces();
+    layers.getLayer("borders")->enabled = states;
+    layers.getLayer("wind")->enabled = wind;
 
-        "heights",
-        "temp",
-        "hum",
+    drawTerrain();
+    drawRivers();
+    if (camera.showsProvinces()) drawProvinceBorders();
+    if (roads) drawRoads();
+    if (states) drawBorders();
+    if (wind) drawWind();
+    prepareAnnotations();
 
-        "borders",
-        "labels",
-        "locations",
-        "wind",
-        "watermark"
-      };
-      for (auto name : order) {
-        auto l = layers->getLayer(name);
-        // if (l->damaged && l->enabled) l->clear();
-        l->clear();
+    politicalLabels.clear();
+    if (camera.showsProvinces()) {
+      std::vector<const Province*> labeled;
+      for (const auto& province : administration.provinces()) {
+        if (province.regions.size() >= 12) labeled.push_back(&province);
       }
-
-	  // Its a horrible hack. But renderTexture have no antialiasing=(
-	  // layers->getLayer("roads")->direct = true;
-      Layer* l;
-      l = layers->getLayer("borders"); 
-      if (l->enabled != states || l->damaged) {
-        l->enabled = states;
-        l->damaged = true;
-        if (l->enabled) {
-          l->clear();
-          drawBorders();
-        }
-      }
-
-      l = layers->getLayer("water"); 
-      if (l->enabled != blur || l->damaged) {
-        l->enabled = blur;
-        l->clear();
-        l->damaged = true;
-      }
-
-      l = layers->getLayer("waterClear");
-      if (l->enabled != !blur || l->damaged) {
-        l->enabled = !blur;
-        l->clear();
-        l->damaged = true;
-      }
-
-      l = layers->getLayer("labels");
-      if (l->enabled != labels || l->damaged) {
-        l->enabled = labels;
-        l->damaged = true;
-        if (l->enabled) {
-          l->clear();
-          drawLabels();
-        }
-      }
-
-      l = layers->getLayer("locations");
-      if (l->enabled != locations || l->damaged) {
-        l->enabled = locations;
-        l->damaged = true;
-        if (l->enabled) {
-          l->clear();
-          drawLocations();
-        }
-      }
-
-      l = layers->getLayer("roads");
-      if (l->enabled != roads || l->damaged) {
-        l->enabled = roads;
-        l->damaged = true;
-        l->clear();
-        drawRoads();
-      }
-
-      l = layers->getLayer("heights");
-      if (l->enabled != heights || l->damaged) {
-        l->enabled = heights;
-        l->damaged = true;
-        l->clear();
-        drawHeights();
-      }
-
-      l = layers->getLayer("temp");
-      if (l->enabled != temp || l->damaged) {
-        l->enabled = temp;
-        l->damaged = true;
-        l->clear();
-        drawTemp();
-      }
-
-      l = layers->getLayer("hum");
-      if (l->enabled != hum || l->damaged) {
-        l->enabled = hum;
-        l->damaged = true;
-        l->clear();
-        drawHum();
-      }
-
-      drawPolygons();
-      // drawWind();
-      drawRivers();
-      drawLakes();
-      drawMark();
-
-
-      layers->setShader("water", &shader_blur);
-      layers->setMask("rivers", layers->getLayer("land"));
-
-      for (auto name : order) {
-        if (layers->getLayer(name)->damaged) {
-          layers->invalidateLayer(name);
-        }
-      }
-
-      needUpdate = false;
-      if (useCacheMap) {
-        cachedMap.draw(*layers);
-      }
-
-      if (wind) {
-        drawWind();
-      }
-      drawMap();
-
-      auto t1 = std::chrono::system_clock::now();
-        using milliseconds = std::chrono::duration<double, std::milli>;
-        milliseconds ms = t1 - t0;
-        std::cout << "time taken by drawMap[needUpdate]: " << rang::fg::green << ms.count() << rang::style::reset << '\n';
-    } else {
-      if (useCacheMap) {
-        sf::RectangleShape rectangle;
-        rectangle.setSize(sf::Vector2f(window->getSize().x,
-        window->getSize().y));
-        rectangle.setPosition(0, 0);
-        cachedMap.display();
-        rectangle.setTexture(&(cachedMap.getTexture()));
-
-        window->draw(rectangle);
-      } else {
-      window->draw(*layers);
+      std::stable_sort(labeled.begin(), labeled.end(), [](const Province* a, const Province* b) {
+        return a->regions.size() > b->regions.size();
+      });
+      for (const auto* province : labeled) {
+        politicalLabels.emplace_back(province->name, province->labelPosition);
       }
     }
+    if (camera.detail() == MapDetail::World && states) {
+      struct CountryLabel {
+        sf::Vector2f center;
+        std::vector<sf::Vector2f> sites;
+      };
+      std::map<const State*, CountryLabel> centers;
+      for (const auto* region : mapgen->map->regions) {
+        if (!region->state || !region->megaCluster->isLand || region->biom == biom::LAKE) continue;
+        auto& country = centers[region->state];
+        const auto position = sf::Vector2f(*region->site);
+        country.center += position;
+        country.sites.push_back(position);
+      }
+      for (const auto& [state, country] : centers) {
+        const auto center = country.center / static_cast<float>(country.sites.size());
+        const auto position = std::min_element(country.sites.begin(), country.sites.end(),
+            [center](auto a, auto b) {
+              return (a - center).lengthSquared() < (b - center).lengthSquared();
+            });
+        politicalLabels.emplace_back(state->name, *position);
+      }
+    }
+  }
+
+  void Painter::drawMap(bool refreshView) {
+    const auto size = window->getSize();
+    if (size.x == 0 || size.y == 0) return;
+
+    constexpr float overscan = 1.12f;
+    const auto limit = sf::Texture::getMaximumSize();
+    const sf::Vector2u pixels{
+        std::min(limit, static_cast<unsigned>(std::ceil(size.x * overscan))),
+        std::min(limit, static_cast<unsigned>(std::ceil(size.y * overscan)))};
+    const auto& view = camera.view();
+
+    if (needUpdate || provinceLayersBuilt != camera.showsProvinces()) {
+      rebuildLayers();
+      provinceLayersBuilt = camera.showsProvinces();
+      needUpdate = false;
+      rasterDirty = true;
+    }
+
+    const bool settled = !viewDirty || navigation.getElapsedTime() > sf::milliseconds(130);
+    if ((rasterSize != pixels || rasterDirty || viewDirty) &&
+        (rasterSize.x == 0 || settled || refreshView)) {
+      const auto start = std::chrono::steady_clock::now();
+      auto nextView = view;
+      nextView.setSize({view.getSize().x * pixels.x / size.x,
+                        view.getSize().y * pixels.y / size.y});
+      shader_blur.setUniform("blur_step", sf::Glsl::Vec2(
+          5.f * uiScale / pixels.x, 5.f * uiScale / pixels.y));
+      if (!layers.prepareEffects(pixels, nextView)) return;
+
+      rasterSize = pixels;
+      rasterView = nextView;
+      if (useCacheMap) {
+        if (cachedMap.getSize() != pixels) {
+          sf::ContextSettings settings;
+          settings.antiAliasingLevel = std::min(4u, sf::RenderTexture::getMaximumAntiAliasingLevel());
+          if (!cachedMap.resize(pixels, settings) && !cachedMap.resize(pixels)) return;
+        }
+        cachedMap.setSmooth(true);
+        cachedMap.setView(rasterView);
+        cachedMap.clear(bgColor);
+        sf::Transform effectPosition;
+        effectPosition.translate(rasterView.getCenter() - rasterView.getSize() / 2.f);
+        effectPosition.scale({rasterView.getSize().x / rasterSize.x,
+                              rasterView.getSize().y / rasterSize.y});
+        layers.draw(cachedMap, &effectPosition);
+        cachedMap.display();
+      }
+      rasterDirty = false;
+      viewDirty = false;
+      const std::chrono::duration<double, std::milli> elapsed =
+          std::chrono::steady_clock::now() - start;
+      std::cout << "Map rendered at " << size.x << "×" << size.y
+                << " in " << elapsed.count() << " ms" << std::endl;
+    }
+
+    const auto* cachedTexture = useCacheMap && !rasterDirty && rasterSize.x > 0
+        ? &cachedMap.getTexture() : nullptr;
+    const auto topLeft = view.getCenter() - view.getSize() / 2.f;
+    const auto bottomRight = view.getCenter() + view.getSize() / 2.f;
+    const auto rasterTop = rasterView.getCenter() - rasterView.getSize() / 2.f;
+    const auto rasterBottom = rasterView.getCenter() + rasterView.getSize() / 2.f;
+    const bool covered = !rasterDirty && rasterSize.x > 0 &&
+                         topLeft.x >= rasterTop.x && topLeft.y >= rasterTop.y &&
+                         bottomRight.x <= rasterBottom.x && bottomRight.y <= rasterBottom.y;
+    if (!covered) {
+      // Draw the current meshes while the camera is outside the cached pixels.
+      layers.draw(*window);
+      return;
+    }
+
+    sf::Transform effectPosition;
+    effectPosition.translate(rasterTop);
+    effectPosition.scale({rasterView.getSize().x / rasterSize.x,
+                          rasterView.getSize().y / rasterSize.y});
+    if (cachedTexture) {
+      sf::RenderStates states(effectPosition);
+      states.blendMode = sf::BlendNone;
+      window->draw(sf::Sprite(*cachedTexture), states);
+    } else {
+      layers.draw(*window, &effectPosition);
+    }
+  }
+
+  void Painter::drawProvinceBorders() {
+    std::vector<sf::Vertex> lines;
+    const auto& borders = administration.provinceBorders();
+    lines.reserve(borders.size() * 2);
+    const sf::Color color(241, 220, 164, 215);
+    for (const auto& [first, second] : borders) {
+      lines.push_back({first, color});
+      lines.push_back({second, color});
+    }
+    layers.getLayer("provinceBorders")->addMesh(std::move(lines), nullptr, sf::PrimitiveType::Lines);
   }
 
   void Painter::drawBorders() {
-    auto layer = layers->getLayer("borders");
-    auto ends = filterObjects(
-        mapgen->map->regions,
-        (filterFunc<Region>)[&](Region * r) {
-          if (r->stateBorder && !r->seaBorder &&
-              std::count_if(r->neighbors.begin(), r->neighbors.end(),
-                            [&](Region *n) {
-                              return n->stateBorder && !n->seaBorder &&
-                                     n->state == r->state;
-                            }) == 1) {
-            return true;
-          }
-          return false;
-        },
-        (sortFunc<Region>)[&](Region * r, Region * r2) { return false; });
-
-    std::vector<Region *> used;
-    std::vector<Region *> exclude;
-    for (auto r : ends) {
-      sf::ConvexShape polygon;
-      PointList points = r->getPoints();
-      polygon.setPointCount(points.size());
-      int n = 0;
-      for (auto p : points) {
-        polygon.setPoint(n, sf::Vector2f(p->x, p->y));
-        n++;
-      }
-
-      sf::Color col(sf::Color::Black);
-      polygon.setFillColor(col);
-      // window->draw(polygon);
-
-      if (std::count(used.begin(), used.end(), r) == 0) {
-        auto line = new sw::Spline();
-        sf::Color col = stateColors[r->state->name];
-        // col.a = 150;
-        line->setColor(col);
-        line->setThickness(4);
-        nextBorder(r, &used, line, &ends, &exclude);
-
-        line->setBezierInterpolation();
-        line->setInterpolationSteps(20);
-        line->smoothHandles();
-        line->update();
-        layer->shapes.push_back(line);
-      }
+    std::vector<sf::Vertex> triangles;
+    const auto& borders = administration.countryBorders();
+    triangles.reserve(borders.size() * 6);
+    const sf::Color color(251, 224, 172);
+    constexpr float halfWidth = 0.85f;
+    for (const auto& [first, second] : borders) {
+      const auto delta = second - first;
+      const auto length = delta.length();
+      if (length == 0.f) continue;
+      const auto cap = delta * (halfWidth / length);
+      const sf::Vector2f normal{-cap.y, cap.x};
+      const sf::Vertex a{first - cap + normal, color};
+      const sf::Vertex b{first - cap - normal, color};
+      const sf::Vertex c{second + cap - normal, color};
+      const sf::Vertex d{second + cap + normal, color};
+      triangles.insert(triangles.end(), {a, b, c, a, c, d});
     }
-  }
-
-  void Painter::nextBorder(Region *r, std::vector<Region *> *used, sw::Spline *line,
-                  std::vector<Region *> *ends, std::vector<Region *> *exclude) {
-
-    if (std::count(used->begin(), used->end(), r) == 0) {
-      int i = line->getVertexCount();
-      line->addVertex(
-          i, {static_cast<float>(r->site->x), static_cast<float>(r->site->y)});
-      used->push_back(r);
-    }
-
-    auto ns = filterObjects(
-        r->neighbors,
-        (filterFunc<Region>)[&](Region * n) {
-          if (n->stateBorder && !n->seaBorder &&
-              std::count(used->begin(), used->end(), n) == 0 &&
-              std::count(exclude->begin(), exclude->end(), n) == 0 &&
-              n->state == r->state) {
-            return true;
-          }
-          return false;
-        },
-        (sortFunc<Region>)[&](Region * r, Region * r2) { return false; });
-
-    if (ns.size() > 0) {
-      nextBorder(ns[0], used, line, ends, exclude);
-    } else if (std::count(ends->begin(), ends->end(), r) == 0) {
-      exclude->push_back(r);
-      used->pop_back();
-      line->removeVertex(line->getVertexCount() - 1);
-      nextBorder(used->back(), used, line, ends, exclude);
-    }
+    layers.getLayer("borders")->addMesh(std::move(triangles));
   }
 
   void Painter::drawMark() {
-    sf::Vector2u windowSize = window->getSize();
-    char mt[40];
-    sprintf(mt, "Mapgen [%s] by Averrin", VERSION.c_str());
-    sf::Text *mark = new sf::Text(mt, sffont);
-    mark->setCharacterSize(15);
-    mark->setFillColor(sf::Color::White);
-    mark->setOutlineColor(sf::Color(23, 23, 23));
-    mark->setOutlineThickness(1);
-    mark->setPosition(sf::Vector2f(windowSize.x - 240, windowSize.y - 25));
-
-    layers->getLayer("watermark")->add(mark);
+    const auto size = sf::Vector2f(window->getSize());
+    const auto bounds = watermark.getLocalBounds();
+    watermark.setPosition(size - bounds.position - bounds.size - sf::Vector2f(10.f, 10.f) * uiScale);
+    window->draw(watermark);
   }
 
-  void Painter::drawObjects(std::vector<sf::ConvexShape> op) {
-    for (auto obj : op) {
+  void Painter::drawObjects(const std::vector<sf::ConvexShape>& op) {
+    for (const auto& obj : op) {
       window->draw(obj);
     }
   }
 
   void Painter::drawLocations() {
-    for (Region *region : mapgen->map->regions) {
-      if (region->location != nullptr) {
-        auto sprite = new sf::Sprite();
+    iconVertices.clear();
+    for (const auto& icon : landmarks) {
+      if (camera.detail() == MapDetail::World && !icon.major) continue;
+      if (icon.roadside && !camera.showsProvinces()) continue;
+      const sf::Vector2f pixel(window->mapCoordsToPixel(icon.position, camera.view()));
+      if (!visible(pixel, 20.f * uiScale)) continue;
 
-        if ((region->city != nullptr) || (region->city == nullptr)) {
-          // auto texture = images["village"];
-          auto texture = locationIcons[region->location->type];
-          if (region->city != nullptr) {
-            if (region->city->isCapital) {
-              texture = locationIcons[CAPITAL];
-            } else if (region->city->population > 2000) {
-              // texture = icons["castle"];
-            }
-          }
-          sprite->setTexture(*texture);
-          auto p = region->site;
-          // auto size = texture->getSize();
-          // sprite.setScale(0.05, 0.05);
-          sprite->setPosition(
-              sf::Vector2f(p->x - iconSize / 2.f, p->y - iconSize / 2.f));
-          layers->getLayer("locations")->add(sprite);
-        }
-      }
+      const float scale = uiScale * (icon.roadside ? 0.75f : 1.f);
+      const sf::Vector2f size{std::round(icon.tile.size.x * scale),
+                              std::round(icon.tile.size.y * scale)};
+      const sf::Vector2f top{std::round(pixel.x - size.x / 2.f),
+                             std::round(pixel.y - size.y / 2.f)};
+      const sf::Vector2f uv(icon.tile.position);
+      const sf::Vector2f texSize(icon.tile.size);
+      const sf::Vertex a{top, sf::Color::White, uv};
+      const sf::Vertex b{{top.x + size.x, top.y}, sf::Color::White, {uv.x + texSize.x, uv.y}};
+      const sf::Vertex c{top + size, sf::Color::White, uv + texSize};
+      const sf::Vertex d{{top.x, top.y + size.y}, sf::Color::White, {uv.x, uv.y + texSize.y}};
+      iconVertices.insert(iconVertices.end(), {a, b, c, a, c, d});
     }
-  }
-
-  void Painter::drawLakes() {
-    std::vector<Region *> regions = mapgen->map->regions;
-    for (auto region : regions) {
-      if (region->biom != biom::LAKE) {
-        continue;
-      }
-      auto polygon = getPolygon(region);
-
-      if (region->isCoast()) {
-        layers->getLayer("lakes")->add(polygon);
-      }
-      layers->getLayer("lakes")->add(polygon);
+    if (!iconVertices.empty()) {
+      window->draw(iconVertices.data(), iconVertices.size(), sf::PrimitiveType::Triangles, &iconAtlas);
     }
-  }
-
-  void Painter::drawHeights() {
-    for (auto region : mapgen->map->regions) {
-      if (!region->cluster->isLand) continue;
-      
-      auto polygon = new sf::ConvexShape();
-      PointList points = region->getPoints();
-      polygon->setPointCount(points.size());
-      int n = 0;
-      for (PointList::iterator it2 = points.begin(); it2 < points.end();
-          it2++, n++) {
-        sf::Vector2<double> *p = points[n];
-        polygon->setPoint(n, sf::Vector2f(p->x, p->y));
-      }
-
-      auto col = sf::Color::Black;
-      col.r = 255 * (region->getHeight(region->site)) / 1.6;
-      col.b = 20;
-      col.g = 20;
-      polygon->setFillColor(col);
-
-      layers->getLayer("heights")->add(polygon);
-    }
-  }
-
-  void Painter::drawTemp() {
-    for (auto region : mapgen->map->regions) {
-      if (!region->cluster->isLand) continue;
-      
-      auto polygon = new sf::ConvexShape();
-      PointList points = region->getPoints();
-      polygon->setPointCount(points.size());
-      int n = 0;
-      for (PointList::iterator it2 = points.begin(); it2 < points.end();
-          it2++, n++) {
-        sf::Vector2<double> *p = points[n];
-        polygon->setPoint(n, sf::Vector2f(p->x, p->y));
-      }
-
-      auto col = sf::Color::Black;
-      if (region->temperature > 0) {
-        col.r = 50 + 205 * (region->temperature / 45.f);
-        col.b = 50;
-        col.g = 50;
-      } else {
-        col.b = 50 - 205 * (region->temperature / 15.f);
-        col.r = 50;
-        col.g = 50;
-      }
-      polygon->setFillColor(col);
-
-      layers->getLayer("temp")->add(polygon);
-    }
-  }
-
-  void Painter::drawHum() {
-    for (auto region : mapgen->map->regions) {
-      if (!region->cluster->isLand) continue;
-      
-      auto polygon = new sf::ConvexShape();
-      PointList points = region->getPoints();
-      polygon->setPointCount(points.size());
-      int n = 0;
-      for (PointList::iterator it2 = points.begin(); it2 < points.end();
-          it2++, n++) {
-        sf::Vector2<double> *p = points[n];
-        polygon->setPoint(n, sf::Vector2f(p->x, p->y));
-      }
-
-      auto col = sf::Color::Black;
-      col.b = 255 * (region->humidity / 2.f);
-      // col.a = 255 * region->humidity / 2;
-      col.r = 50;
-      col.g = 50;
-      polygon->setFillColor(col);
-
-      layers->getLayer("hum")->add(polygon);
-    }
-  }
-
-  sf::ConvexShape* Painter::getPolygon(Region *region) {
-    auto polygon = new sf::ConvexShape();
-    PointList points = region->getPoints();
-    polygon->setPointCount(points.size());
-    int n = 0;
-    for (PointList::iterator it2 = points.begin(); it2 < points.end();
-         it2++, n++) {
-      sf::Vector2<double> *p = points[n];
-      polygon->setPoint(n, sf::Vector2f(p->x, p->y));
-    }
-
-      sf::Color col(biomColors[region->biom]);
-
-    if (region->border && !region->megaCluster->isLand) {
-      int r = col.r;
-      int g = col.g;
-      int b = col.b;
-      int s = 1;
-      for (auto n : region->neighbors) {
-        if (n->megaCluster->isLand) {
-          continue;
-        }
-          r += biomColors[n->biom].r;
-          g += biomColors[n->biom].g;
-          b += biomColors[n->biom].b;
-        s++;
-      }
-      col.r = r / s;
-      col.g = g / s;
-      col.b = b / s;
-    }
-    auto hsl = TurnToHSL(col);
-    if (region->megaCluster->isLand) {
-      float h = region->getHeight(region->site);
-      hsl.Luminance -= 20;
-      hsl.Luminance += lumDelta * h;
-      hsl.Luminance = std::max(hsl.Luminance, double(0));
-      hsl.Luminance = std::min(hsl.Luminance, double(100));
-    }
-    hsl.Hue += (rand() % (hueDelta*2)) - hueDelta;
-    col = hsl.TurnToRGB();
-
-    if (useTextures) {
-      if (region->biom == biom::FORREST ||
-          region->biom == biom::RAIN_FORREST) {
-        // auto sp = sf::ConvexShape(*polygon);
-        // sp.setFillColor(sf::Color(10, 10, 10));
-        polygon->move(0, -forrestBorderHeight);
-        layers->getLayer("forrest")->add(polygon);
-        // polygons.push_back(DrawableRegion{sp, region, 2});
-        polygon->setTexture(images["tt"]);
-        // polygons.push_back(DrawableRegion{polygon, region, 2});
-      } else if (region->biom == biom::SAND || region->biom == biom::DESERT)
-      {
-        if (region->biom == biom::SAND) {
-          polygon->setFillColor(sf::Color(240,240,240));
-        }
-        polygon->setTexture(images["st"]);
-      } else if (region->biom == biom::GRASS ||
-                 region->biom == biom::MEADOW) {
-        polygon->setTexture(images["snow"]);
-      } else if (region->biom == biom::PRAIRIE) {
-        polygon->setTexture(images["pt"]);
-      } else if (region->biom == biom::ICE || region->biom == biom::SNOW) {
-        if (region->biom == biom::ICE) {
-          auto sp = sf::ConvexShape(*polygon);
-          sp.setFillColor(sf::Color(200, 200, 240));
-          sp.move(0, 5);
-          // polygons.push_back(DrawableRegion{sp, region, 2});
-          // polygon->setTexture(images["snow"]); //
-          // polygons.push_back(DrawableRegion{polygon, region, 2});
-        }
-        polygon->setTexture(images["snow"]);
-      }
-    }
-
-    polygon->setFillColor(col);
-    if (edges && (region->megaCluster->isLand || !blur)) {
-      polygon->setOutlineColor(sf::Color(100, 100, 100));
-      polygon->setOutlineThickness(1);
-    }
-
-    if (minerals && (region->megaCluster->isLand || !blur)) {
-        sf::Color col(biomColors[region->biom]);
-      col.g = 255 * (region->minerals) / 1.2;
-      col.b = col.b / 3;
-      col.r = col.g / 3;
-      polygon->setFillColor(col);
-    }
-
-    return polygon;
   }
 
   void Painter::drawWind() {
-
-    std::vector<Region *> regions = mapgen->map->regions;
-    for (Region *region : regions) {
+    std::vector<sf::Vertex> lines;
+    const auto& weather = *mapgen->weather;
+    for (auto* region : mapgen->map->regions) {
       if (!region->cluster->isLand) continue;
-        sf::Vertex line[2];
-
-      line[0].position = sf::Vector2f(static_cast<float>(region->site->x),
-                                      static_cast<float>(region->site->y));
-      line[0].color = sf::Color::Green;
-      auto r2 = region->getRegionWithDirection(mapgen->weather->windAngle, mapgen->weather->windForce);
-      if (r2 == nullptr) continue;
-      line[1].position =
-          sf::Vector2f(static_cast<float>(r2->site->x),
-                       static_cast<float>(r2->site->y));
-      line[1].color = sf::Color::Red;
-
-        cachedMap.draw(line, 2, sf::Lines);
-      }
+      const auto* target =
+          region->getRegionWithDirection(weather.windAngle, weather.windForce);
+      if (!target) continue;
+      lines.push_back({sf::Vector2f(*region->site), sf::Color::Green});
+      lines.push_back({sf::Vector2f(*target->site), sf::Color::Red});
     }
-
-  void Painter::drawPolygons() {
-    infoPolygons.clear();
-    poi.clear();
-    walkers.clear();
-    currentRegionCache = nullptr;
-
-    std::vector<Region *> regions = mapgen->map->regions;
-    for (Region *region : regions) {
-      if (region->biom == biom::LAKE) {
-        continue;
-      }
-      auto polygon = getPolygon(region);
-      if (region->megaCluster->isLand) {
-        layers->getLayer("land")->add(polygon);
-        auto p2 = new sf::ConvexShape(*polygon);
-        auto nc = polygon->getFillColor();
-        auto hsl = TurnToHSL(biomColors[region->biom]);
-        hsl.Luminance -= 20;
-        nc = hsl.TurnToRGB();
-        nc.a = 180;
-        p2->setFillColor(nc);
-        p2->move(0, landBorderHeight);
-        layers->getLayer("landBorder")->add(p2);
-        if (region->isCoast()) {
-          layers->getLayer("water")->add(polygon);
-        }
-      } else {
-        layers->getLayer("water")->add(polygon);
-        layers->getLayer("waterClear")->add(polygon);
-      }
-    }
-
-    needUpdate = true;
+    layers.getLayer("wind")->addMesh(std::move(lines), nullptr, sf::PrimitiveType::Lines);
   }
 
-  sf::Texture Painter::getScreenshot() {
-    sf::Vector2u windowSize = window->getSize();
+  void Painter::drawTerrain() {
+    std::vector<TerrainCell> cells;
+    cells.reserve(mapgen->map->regions.size());
+    const bool local = camera.detail() == MapDetail::Local;
+    const bool world = camera.detail() == MapDetail::World;
+    const bool provinces = camera.showsProvinces();
+    const std::array provinceTints{
+        sf::Color(205, 168, 106, 109), sf::Color(63, 90, 114, 110),
+        sf::Color(168, 111, 92, 113), sf::Color(89, 134, 121, 104),
+        sf::Color(105, 76, 124, 109), sf::Color(185, 185, 109, 109)};
+    for (auto* region : mapgen->map->regions) {
+      TerrainCell cell;
+      const auto points = region->getPoints();
+      cell.boundary.reserve(points.size());
+      for (auto* point : points) cell.boundary.emplace_back(*point);
+
+      const auto& biome = region->biom;
+      const auto palette = biomColors.find(biome);
+      const auto base = palette == biomColors.end() ? sf::Color::White : palette->second;
+      auto blended = base;
+      cell.land = region->megaCluster->isLand;
+      cell.lake = biome == biom::LAKE;
+      cell.coast = blur && cell.land && region->isCoast();
+      const float height = region->getHeight(region->site);
+      if (region->border && !cell.land) {
+        unsigned red = base.r, green = base.g, blue = base.b, count = 1;
+        for (const auto* neighbor : region->neighbors) {
+          if (neighbor->megaCluster->isLand) continue;
+          const auto it = biomColors.find(neighbor->biom);
+          if (it == biomColors.end()) continue;
+          red += it->second.r;
+          green += it->second.g;
+          blue += it->second.b;
+          ++count;
+        }
+        blended = sf::Color(red / count, green / count, blue / count);
+      }
+
+      auto hsl = TurnToHSL(blended);
+      if (cell.land) {
+        hsl.Luminance = std::clamp(hsl.Luminance - 20.0 + lumDelta * height, 0.0, 100.0);
+      }
+      if (hueDelta > 0) {
+        const auto x = static_cast<unsigned>(region->site->x * 32.0);
+        const auto y = static_cast<unsigned>(region->site->y * 32.0);
+        const auto variation = (x * 73856093u) ^ (y * 19349663u);
+        hsl.Hue += static_cast<int>(variation % (2u * hueDelta)) - hueDelta;
+      }
+      cell.fill = hsl.TurnToRGB();
+      if (minerals && (cell.land || !blur)) {
+        const auto green = channel(255.f * region->minerals / 1.2f);
+        cell.fill = sf::Color(green / 3, green, base.b / 3);
+      }
+      if (blur && cell.land) {
+        auto shade = TurnToHSL(base);
+        shade.Luminance -= 20;
+        cell.coastShade = shade.TurnToRGB();
+        cell.coastShade.a = 180;
+      }
+      if ((edges || local) && (cell.land || !blur)) {
+        cell.outline = edges ? 1.f : 0.3f;
+        cell.outlineColor = edges ? sf::Color(100, 100, 100) : sf::Color(35, 40, 35, 145);
+      }
+      if (useTextures) {
+        if (biome == biom::FORREST || biome == biom::RAIN_FORREST) {
+          cell.texture = TerrainTexture::Forest;
+          cell.elevation = -static_cast<float>(forrestBorderHeight);
+        } else if (biome == biom::SAND || biome == biom::DESERT) {
+          cell.texture = TerrainTexture::Sand;
+        } else if (biome == biom::GRASS || biome == biom::MEADOW ||
+                   biome == biom::ICE || biome == biom::SNOW) {
+          cell.texture = TerrainTexture::Snow;
+        } else if (biome == biom::PRAIRIE) {
+          cell.texture = TerrainTexture::Prairie;
+        }
+      }
+
+      if (cell.land && !cell.lake && region->state) {
+        if (const auto* province = provinces ? administration.provinceFor(region) : nullptr) {
+          cell.stateArea = provinceTints[province->tint % provinceTints.size()];
+        } else if (world || areas) {
+          const auto color = stateColors.find(region->state->name);
+          if (color != stateColors.end()) {
+            cell.stateArea = color->second;
+            cell.stateArea->a = world ? 225 : 150;
+          }
+        }
+      }
+      if (!world && region->urbanCity && (local || region->urbanCity->builtUp.size() > 1)) {
+        cell.urbanArea = region->city ? sf::Color(223, 180, 130, 228)
+                                     : sf::Color(199, 144, 106, 197);
+      }
+      if (region->cluster->isLand) {
+        if (heights) cell.heightOverlay = sf::Color(channel(255.f * height / 1.6f), 20, 20);
+        if (temp) {
+          const float t = region->temperature;
+          cell.temperatureOverlay = t > 0.f
+              ? sf::Color(channel(50.f + 205.f * t / 45.f), 50, 50)
+              : sf::Color(50, 50, channel(50.f - 205.f * t / 15.f));
+        }
+        if (hum) cell.humidityOverlay = sf::Color(50, 50, channel(255.f * region->humidity / 2.f));
+      }
+      cells.push_back(std::move(cell));
+    }
+
+    auto batches = buildTerrainMesh(cells, blur, static_cast<float>(landBorderHeight));
+    constexpr std::array names{"water", "landBorder", "land", "forrest", "lakes",
+                               "stateAreas", "urban", "heights", "temp", "hum"};
+    constexpr std::array textures{"", "tt", "st", "snow", "pt", ""};
+    for (std::size_t layer = 0; layer < batches.size(); ++layer) {
+      auto* target = layers.getLayer(names[layer]);
+      for (std::size_t material = 0; material < batches[layer].size(); ++material) {
+        auto& vertices = batches[layer][material];
+        if (vertices.empty()) continue;
+        const auto texture = textures[material][0] ? images.find(textures[material]) : images.end();
+        target->addMesh(std::move(vertices), texture != images.end() ? &texture->second : nullptr);
+      }
+    }
+  }
+
+  bool Painter::saveScreenshot(const fs::path& path) const {
     sf::Texture texture;
-    texture.create(windowSize.x, windowSize.y);
+    if (!texture.resize(window->getSize())) {
+      return false;
+    }
     texture.update(*window);
-    return texture;
+    return texture.copyToImage().saveToFile(path);
   }
 
-  void Painter::draw() {
+  void Painter::draw(sf::Time elapsed, bool refreshView) {
+    const auto size = window->getSize();
+    if (!size.x || !size.y) return;
+
     window->clear(bgColor);
-    drawMap();
+    window->setView(camera.view());
+    drawMap(refreshView);
 
-    if (showWalkers) {
-      if (mapgen->map->roads.size() != 0) {
-        drawWalkers();
+    window->setView(sf::View(sf::FloatRect({0.f, 0.f}, sf::Vector2f(size))));
+    if (locations) drawLocations();
+    if (labels) drawLabels();
+    if (roads && showWalkers && camera.detail() != MapDetail::World) {
+      for (auto& walker : walkers) {
+        walker.advance(std::min(elapsed.asSeconds(), 0.1f));
+        const sf::Vector2f pixel(window->mapCoordsToPixel(walker.shape.getPosition(), camera.view()));
+        if (!visible(pixel, 8.f * uiScale)) continue;
+        auto marker = walker.shape;
+        marker.setPosition(pixel);
+        marker.setScale({uiScale, uiScale});
+        window->draw(marker);
       }
     }
-  }
-
-  void Painter::drawWalkers() {
-    if (walkers.size() == 0) {
-      int n = 0;
-      while (n < mapgen->map->cities.size()) {
-        auto c = mapgen->map->cities[n];
-        if (c->roads.size() == 0) {
-          n++;
-          continue;
-        }
-        auto w = new Walker(c, mapgen);
-        walkers.push_back(w);
-        n++;
-      }
-    } else {
-      for (auto w : walkers) {
-        w->tick();
-        if (w->shape != nullptr) {
-          window->draw(*w->shape);
-        }
-      }
-    }
+    drawMark();
+    window->setView(camera.view());
   }

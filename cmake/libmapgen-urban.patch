@@ -1,0 +1,435 @@
+--- a/include/mapgen/City.hpp
++++ b/include/mapgen/City.hpp
+@@ -18,6 +18,7 @@
+ 
+   int population = 1000;
+   float wealth = 1.f;
++  unsigned int foodImported = 0;
+   std::vector<Road*> roads;
+   std::map<City*,float> cache;
+   float getPrice(Package* p);
+--- a/include/mapgen/Simulator.hpp
++++ b/include/mapgen/Simulator.hpp
+@@ -30,7 +30,7 @@
+ 
+   void simulateEconomy(const MapProgressSink& progress);
+   void economyTick(int y);
+-  void populationTick(int y);
++  void populationTick(const std::vector<double>& carryingCapacity);
+   void disasterTick(int y);
+ 
+   template<typename Iter>
+--- a/src/City.cpp
++++ b/src/City.cpp
+@@ -3,6 +3,7 @@
+ #include "mapgen/Package.hpp"
+ #include "mapgen/Region.hpp"
+ #include "mapgen/utils.hpp"
++#include <cmath>
+ 
+ City::City(Region *r, std::string n, LocationType t)
+     : Location::Location(r, n, t), isCapital(false) {
+@@ -27,82 +28,43 @@
+   return goods;
+ }
+ 
+-std::pair<int,int> City::buyGoods(std::vector<Package *> *goods) {
+-  unsigned int mineralsNeeded =
+-      population * (economyVars->CONSUME_MINERALS_POPULATION_MODIFIER -
+-                    region->minerals * economyVars->MINERALS_POPULATION_PRODUCE);
+-  unsigned int agroNeeded =
+-      population * (economyVars->CONSUME_AGRO_POPULATION_MODIFIER -
+-                    region->nice * economyVars->AGRO_POPULATION_PRODUCE);
++std::pair<int, int> City::buyGoods(std::vector<Package*>* goods) {
++  const auto demand = [&](float consumption, float localProduction) {
++    return static_cast<unsigned int>(population * std::max(0.f, consumption - localProduction));
++  };
++  const auto food = demand(economyVars->CONSUME_AGRO_POPULATION_MODIFIER,
++                           region->nice * economyVars->AGRO_POPULATION_PRODUCE);
++  const auto minerals = demand(economyVars->CONSUME_MINERALS_POPULATION_MODIFIER,
++                               region->minerals * economyVars->MINERALS_POPULATION_PRODUCE);
+ 
+-  std::vector<Package *> mineralsCandidates;
+-  std::vector<Package *> agroCandidates;
+-  int b = 0;
++  const auto buy = [&](PackageType type, unsigned int requested) {
++    if (requested == 0 || population == 0) return 0u;
++    std::vector<std::pair<float, Package*>> offers;
++    for (auto* package : *goods) {
++      if (package->type == type && package->owner != this && package->count > 0) {
++        offers.emplace_back(getPrice(package), package);
++      }
++    }
++    std::stable_sort(offers.begin(), offers.end(), [](const auto& a, const auto& b) {
++      return a.first < b.first;
++    });
+ 
+-  std::copy_if(
+-      goods->begin(), goods->end(), std::back_inserter(mineralsCandidates),
+-      [&](Package *p) { return p->type == MINERALS && p->owner != this; });
+-  std::sort(mineralsCandidates.begin(), mineralsCandidates.end(),
+-            [&](Package *p1, Package *p2) {
+-              if (getPrice(p1) < getPrice(p2)) {
+-                return true;
+-              }
+-              return false;
+-            });
+-  std::copy_if(
+-      goods->begin(), goods->end(), std::back_inserter(agroCandidates),
+-      [&](Package *p) { return p->type == AGROCULTURE && p->owner != this; });
+-  std::sort(agroCandidates.begin(), agroCandidates.end(),
+-            [&](Package *p1, Package *p2) {
+-              if (getPrice(p1) < getPrice(p2)) {
+-                return true;
+-              }
+-              return false;
+-            });
++    unsigned int remaining = requested;
++    for (const auto& [price, package] : offers) {
++      const auto available = std::min(remaining, package->count);
++      const auto quantity = price <= 0.f ? available : static_cast<unsigned int>(
++          std::min<double>(available, std::floor(double(wealth) * population / price)));
++      if (quantity == 0) break;
++      package->buy(this, price, quantity);
++      remaining -= quantity;
++      if (remaining == 0) break;
++    }
++    return requested - remaining;
++  };
+ 
+-  if (agroCandidates.size() > 0) {
+-    int n = 0;
+-    auto p = agroCandidates[n];
+-    unsigned int c = 0;
+-    while (agroNeeded > 0 && n < int(agroCandidates.size())) {
+-      p = agroCandidates[n];
+-	  auto price = getPrice(p);
+-      c = std::min((int)agroNeeded, (int)p->count);
+-	  if (price / population * c > wealth) {
+-		  break;
+-	  }
+-	  b += c;
+-      agroNeeded -= c;
+-      p->buy(this, price, c);
+-      goods->erase(std::remove(goods->begin(), goods->end(), p));
+-      n++;
+-    }
+-  }
+-
+-  if (mineralsCandidates.size() > 0) {
+-    int n = 0;
+-    auto p = mineralsCandidates[n];
+-    unsigned int c = 0;
+-    while (mineralsNeeded > 0 && n < int(mineralsCandidates.size())) {
+-      p = mineralsCandidates[n];
+-	  auto price = getPrice(p);
+-      c = std::min((int)mineralsNeeded, (int)p->count);
+-	  if (price / population * c > wealth) {
+-		  break;
+-	  }
+-	  b += c;
+-      mineralsNeeded -= c;
+-      p->buy(this, price, c);
+-      goods->erase(std::remove(goods->begin(), goods->end(), p));
+-      n++;
+-    }
+-  }
+-
+-  //this->wealth -= (float)(economyVars->CANT_BUY_AGRO * agroNeeded / this->population);
+-  //this->wealth -= (float)(
+-  //    economyVars->CANT_BUY_MINERALS * mineralsNeeded / this->population);
+-  //wealth = std::max(wealth, 0.f);
+-  return std::make_pair(agroNeeded + mineralsNeeded, b);
++  foodImported = buy(AGROCULTURE, food);
++  const auto acquired = foodImported + buy(MINERALS, minerals);
++  return {static_cast<int>(food + minerals - acquired), static_cast<int>(acquired)};
+ }
+ 
+ float City::getPrice(Package *p) {
+@@ -118,8 +80,6 @@
+     if (path != roads.end()) {
+       price *= 1 + ((*path)->cost / 10000.f);
+     } else {
+-      mg::warn("Road not found: from ", *this);
+-      mg::warn("Road not found: to ", *p->owner);
+       price *= 1.5;
+     }
+     if (p->owner->region->state != region->state) {
+--- a/src/MapGenerator.cpp
++++ b/src/MapGenerator.cpp
+@@ -244,6 +244,29 @@
+     }
+     if (sn == en) {
+       r->seaBorder = true;
++    }
++  }
++
++  // A country with no specialized settlement still needs a local market.
++  for (const auto* state : map->states) {
++    const bool settled = std::any_of(map->cities.begin(), map->cities.end(),
++        [&](const City* city) { return city->region->state == state; });
++    if (settled) continue;
++
++    Region* market = nullptr;
++    float best = -1.f;
++    for (auto* region : regions) {
++      if (region->state != state || region->biom == biom::LAKE) continue;
++      const float score = region->biom.feritlity + region->nice + (region->hasRiver ? 0.25f : 0.f);
++      if (score > best) {
++        market = region;
++        best = score;
++      }
++    }
++    if (market) {
++      auto* city = new City(market, names::generateCityName(_gen), TRADE);
++      map->cities.push_back(city);
++      market->megaCluster->cities.push_back(city);
+     }
+   }
+ }
+--- a/src/Simulator.cpp
++++ b/src/Simulator.cpp
+@@ -13,7 +13,8 @@
+ #include <functional>
+ #include <mutex>
+ #include <thread>
+-#include <numeric>
++#include <cmath>
++#include <unordered_map>
+ 
+ template <typename T> using filterFunc = std::function<bool(T *)>;
+ template <typename T> using sortFunc = std::function<bool(T *, T *)>;
+@@ -37,6 +38,57 @@
+ 
+ namespace {
+ constexpr std::size_t simulationPhases = 6;
++
++double marketAccess(const City& city) {
++  return std::min(1.0, std::log1p(std::max(city.region->traffic, 0)) / 6.0);
++}
++
++std::vector<double> urbanCarryingCapacity(const Map& map) {
++  struct Country {
++    double food = 0.0;
++    std::vector<std::size_t> cities;
++  };
++  std::unordered_map<const State*, Country> markets;
++  const double cellScale = 10000.0 / std::max<std::size_t>(1, map.regions.size());
++  for (const auto* region : map.regions) {
++    if (!region->state || !region->megaCluster->isLand || region->biom == biom::LAKE) continue;
++    // Fertile countryside supports more urban residents. Pasture and fisheries contribute too.
++    const double productivity = 0.18 + region->biom.feritlity * 0.72 + region->nice * 0.10;
++    markets[region->state].food += 240.0 * cellScale * productivity;
++  }
++  for (std::size_t i = 0; i < map.cities.size(); ++i) {
++    markets[map.cities[i]->region->state].cities.push_back(i);
++  }
++
++  std::vector<double> capacity(map.cities.size(), 0.0);
++  for (const auto& entry : markets) {
++    const auto& country = entry.second;
++    if (country.cities.empty()) continue;
++    const auto weight = [&](std::size_t index) {
++      const auto& city = *map.cities[index];
++      const double site = city.region->biom.feritlity + city.region->nice;
++      return city.type == FORT ? 0.4 : 1.0 + marketAccess(city) + site * 0.45;
++    };
++    const auto score = [&](std::size_t index) {
++      const auto& city = *map.cities[index];
++      return weight(index) + (city.type == PORT ? 0.25 : 0.0) +
++             (city.region->hasRiver ? 0.20 : 0.0);
++    };
++    const auto hub = *std::max_element(country.cities.begin(), country.cities.end(),
++        [&](auto a, auto b) { return score(a) < score(b); });
++    double localWeight = 0.0;
++    for (const auto index : country.cities) localWeight += weight(index);
++
++    // The main market draws from the national surplus. Local towns share the rest.
++    constexpr double hubShare = 0.62;
++    for (const auto index : country.cities) {
++      const double share = (1.0 - hubShare) * weight(index) / localWeight +
++                           (index == hub ? hubShare : 0.0);
++      capacity[index] = country.food * share;
++    }
++  }
++  return capacity;
++}
+ }
+ 
+ void Simulator::simulate(const MapProgressSink& progress) {
+@@ -73,6 +125,7 @@
+     c->isCapital = false;
+     c->population = 1000;
+     c->wealth = 1.f;
++    c->foodImported = 0;
+   }
+   for (auto r : map->regions) {
+     if (r->city == nullptr && r->location != nullptr) {
+@@ -119,20 +172,7 @@
+                                r->regions.front()->location == nullptr);
+                      });
+ 
+-  for (auto it = map->cities.begin(); it != map->cities.end();) {
+-    auto* c = *it;
+-    if (c->roads.empty()) {
+-      c->region->city = nullptr;
+-      c->region->location = nullptr;
+-
+-      auto& cc = c->region->megaCluster->cities;
+-      cc.erase(std::remove(cc.begin(), cc.end(), c), cc.end());
+-
+-      auto& cl = map->locations;
+-      cl.erase(std::remove(cl.begin(), cl.end(), c), cl.end());
+-      it = map->cities.erase(it);
+-      continue;
+-    }
++  for (auto* c : map->cities) {
+     c->roads.erase(
+         std::remove_if(c->roads.begin(), c->roads.end(),
+                        [&](Road *r) {
+@@ -142,7 +182,6 @@
+                                  r->regions.front()->location == nullptr);
+                        }),
+         c->roads.end());
+-    ++it;
+   }
+ 
+   for (auto r : map->roads) {
+@@ -164,9 +203,10 @@
+ void Simulator::simulateEconomy(const MapProgressSink& progress) {
+   const auto ticks = static_cast<std::size_t>(std::max(years, 0));
+   if (progress) progress({"Simulating economy", 4, simulationPhases, 0, ticks});
++  const auto capacity = urbanCarryingCapacity(*map);
+   for (int year = 1; year <= years; ++year) {
+     economyTick(year);
+-    populationTick(year);
++    populationTick(capacity);
+     disasterTick(year);
+     if (progress) {
+       progress({"Simulating economy", 4, simulationPhases, static_cast<std::size_t>(year), ticks});
+@@ -174,22 +214,24 @@
+   }
+ }
+ 
+-void Simulator::populationTick(int) {
+-  int p = 0.f;
+-  for (auto c : map->cities) {
+-    c->population *= (float)(1 +
+-                             vars->POPULATION_GROWS * c->wealth *
+-                                 vars->POPULATION_GROWS_WEALTH_MODIFIER);
+-    c->population = std::max(c->population, 0);
+-    p += c->population;
+-    if (c->population > report->maxPopulation) {
+-      report->maxPopulation = c->population;
+-    }
+-    if (c->population != 1000 && c->population < report->minPopulation) {
+-      report->minPopulation = c->population;
+-    }
+-  }
+-  report->population.push_back(p);
++void Simulator::populationTick(const std::vector<double>& carryingCapacity) {
++  double total = 0.0;
++  for (std::size_t i = 0; i < map->cities.size(); ++i) {
++    auto& city = *map->cities[i];
++    const double domestic = carryingCapacity[i];
++    const double imported = city.foodImported /
++        std::max(0.01, double(vars->CONSUME_AGRO_POPULATION_MODIFIER));
++    const double capacity = std::max(1.0, domestic + std::min(imported, domestic * 0.40));
++    const double prosperity = city.wealth / (2.0 + city.wealth);
++    const double rate = vars->POPULATION_GROWS *
++        (0.50 + 0.08 * marketAccess(city) + vars->POPULATION_GROWS_WEALTH_MODIFIER * prosperity);
++    const double change = std::clamp(rate * (1.0 - city.population / capacity), -0.12, 0.20);
++    city.population = std::max(1, static_cast<int>(std::lround(city.population * (1.0 + change))));
++    total += city.population;
++    report->maxPopulation = std::max(report->maxPopulation, city.population);
++    report->minPopulation = std::min(report->minPopulation, city.population);
++  }
++  report->population.push_back(static_cast<float>(total));
+ }
+ 
+ void Simulator::disasterTick(int) {
+@@ -203,28 +245,20 @@
+ }
+ 
+ void Simulator::economyTick(int y) {
+-  // mg::info("Economy year:", y * 10);
+-  std::vector<Package *> *goods = new std::vector<Package *>();
+-  for (auto c : map->cities) {
+-    c->economyVars = vars;
+-    auto lg = c->makeGoods(y);
+-	if (lg != nullptr) {
+-		goods->push_back(lg);
+-	}
+-  }
+-  unsigned int gc = std::accumulate(goods->begin(), goods->end(), 0,
+-                            [](int s, Package *p2) { return s + p2->count; });
+-  // mg::info("Goods for sale:", gc);
+-  std::shuffle(map->cities.begin(), map->cities.end(), *_gen);
+-  unsigned int sn = 0;
+-  unsigned int ab = 0;
+-  for (auto c : map->cities) {
+-    auto r = c->buyGoods(goods);
+-	sn += r.first;
+-	ab += r.second;
+-  }
+-  // mg::info("Bought:", ab);
+-  // mg::info("Still needs:", sn);
++  std::vector<std::unique_ptr<Package>> stock;
++  std::vector<Package*> goods;
++  for (auto* city : map->cities) {
++    city->economyVars = vars;
++    if (auto* package = city->makeGoods(y)) {
++      stock.emplace_back(package);
++      goods.push_back(package);
++    }
++  }
++
++  // Vary the buying order without moving cities out of their capacity slots.
++  auto buyers = map->cities;
++  std::shuffle(buyers.begin(), buyers.end(), *_gen);
++  for (auto* city : buyers) city->buyGoods(&goods);
+ 
+   float w = 0.f;
+   for (auto c : map->cities) {
+@@ -258,6 +292,10 @@
+ 
+ void Simulator::makeRoads(const MapProgressSink& progress) {
+   map->roads.clear();
++  for (auto* city : map->cities) {
++    city->roads.clear();
++    city->cache.clear();
++  }
+   for (auto* region : map->regions) {
+     region->traffic = 0;
+     region->hasRoad = false;
+@@ -368,10 +406,8 @@
+         map->cities,
+         (filterFunc<City>)[&](City * c) { return c->region->state == state; },
+         (sortFunc<City>)[&](City * c, City * c2) {
+-          if (c->wealth > c2->wealth) {
+-            return true;
+-          }
+-          return false;
++          if (c->population != c2->population) return c->population > c2->population;
++          return c->wealth > c2->wealth;
+         });
+ 
+     if (_cities.size() == 0) {
+@@ -393,12 +429,16 @@
+ void Simulator::removeBadPorts() {
+   map->status = "Abandonning ports...";
+   std::vector<City *> cities;
++  std::unordered_map<const State*, std::size_t> settled;
++  for (const auto* city : map->cities) ++settled[city->region->state];
+   int n = 0;
+   std::copy_if(map->cities.begin(), map->cities.end(),
+                std::back_inserter(cities), [&](City *c) {
+-                 bool badPort = c->type == PORT &&
++                 auto& towns = settled[c->region->state];
++                 bool badPort = c->type == PORT && towns > 1 &&
+                                 c->region->traffic <= int(map->cities.size());
+                  if (badPort) {
++                   --towns;
+                    c->region->city = nullptr;
+                    c->region->location = nullptr;
+ 

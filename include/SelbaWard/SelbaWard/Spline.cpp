@@ -32,6 +32,7 @@
 
 #include "Spline.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <assert.h>
 

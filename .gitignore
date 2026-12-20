@@ -3,3 +3,4 @@ bin/*
 build
 Makefile
 imgui.ini
+imgui-hidpi.ini

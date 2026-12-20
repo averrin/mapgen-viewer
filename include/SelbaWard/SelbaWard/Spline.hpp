@@ -127,6 +127,7 @@ public:
 	float getInterpolatedPositionThickness(unsigned int interpolationOffset, unsigned int index = 0u) const; // index is control vertex offset
 	float getInterpolatedPositionThicknessCorrectionScale(unsigned int interpolationOffset, unsigned int index = 0u) const; // index is control vertex offset
 	unsigned int getInterpolatedPositionCount() const;
+	const std::vector<sf::Vertex>& getThickVertices() const { return m_sfmlThickVertices; }
 
 
 private:

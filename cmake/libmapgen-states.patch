@@ -1,0 +1,131 @@
+--- a/src/MapGenerator.cpp
++++ b/src/MapGenerator.cpp
+@@ -5,6 +5,7 @@
+ #include "mapgen/utils.hpp"
+ #include "rang.hpp"
+ #include <VoronoiDiagramGenerator.h>
++#include <array>
+ #include <iterator>
+ #include <random>
+ #include <algorithm>
+@@ -75,45 +76,56 @@
+   map->status = "Making states...";
+   map->stateClusters.clear();
+ 
++  std::vector<Region*> regions;
++  std::vector<Region*> dryLand;
++  for (auto* region : map->regions) {
++    if (!region->megaCluster->isLand) continue;
++    regions.push_back(region);
++    if (region->biom != biom::LAKE) dryLand.push_back(region);
++  }
++  if (dryLand.empty()) return;
++
++  constexpr std::array names{"Blue empire", "Red lands", "Jade marches", "Golden reaches"};
++  std::mt19937 random(static_cast<std::mt19937::result_type>(_seed));
++  const auto count = std::min(dryLand.size(), std::uniform_int_distribution<std::size_t>(2, 4)(random));
++  std::vector<Region*> candidates;
++  const auto minLandmass = std::max<std::size_t>(2, dryLand.size() / 30);
++  for (auto* region : dryLand) {
++    if (region->megaCluster->regions.size() >= minLandmass) candidates.push_back(region);
++  }
++  if (candidates.size() < count) candidates = std::move(dryLand);
++  std::shuffle(candidates.begin(), candidates.end(), random);
++
++  std::vector<Region*> centers{candidates.front()};
++  std::vector<sf::Vector2<double>> sites{*centers.front()->site};
++  const auto separation = [&](const Region* region) {
++    double distance = (*region->site - sites.front()).lengthSquared();
++    for (const auto& site : sites) {
++      distance = std::min(distance, (*region->site - site).lengthSquared());
++    }
++    return distance;
++  };
++  while (centers.size() < count) {
++    auto* center = *std::max_element(candidates.begin(), candidates.end(),
++        [&](const Region* a, const Region* b) { return separation(a) < separation(b); });
++    centers.push_back(center);
++    sites.push_back(*center->site);
++  }
++
+   _bbox = sf::Rect<double>({0, 0}, {static_cast<double>(_w), static_cast<double>(_h)});
+   VoronoiDiagramGenerator vdg;
+-  auto sites = new std::vector<sf::Vector2<double>>();
+-  genRandomSites(*sites, _bbox, _w, _h, 2);
+-  std::unique_ptr<Diagram> diagram;
+-  diagram.reset(vdg.compute(*sites, _bbox));
+-
+-  int n = 0;
+-  for (auto c : diagram->cells) {
+-    State *s = new State(
+-        (n == 0 ? "Blue empire" : "Red lands"), c);
+-    map->states.push_back(s);
+-    n++;
+-  }
+-
+-  for (auto r : map->regions) {
+-    if (!r->megaCluster->isLand) {
+-      continue;
+-    }
+-    for (auto s : map->states) {
+-      if (s->cell->pointIntersection(r->site->x, r->site->y) != -1) {
+-        r->state = s;
+-        auto ms = r->megaCluster->states;
+-        if (std::count(ms.begin(), ms.end(), s) == 0) {
+-          r->megaCluster->states.push_back(s);
+-        }
+-        auto cs = r->cluster->states;
+-        if (std::count(cs.begin(), cs.end(), s) == 0) {
+-          r->cluster->states.push_back(s);
+-        }
+-        break;
+-      }
+-    }
+-  }
+-
+-  auto regions = filterObjects(
+-      map->regions,
+-      (filterFunc<Region>)[&](Region * r) { return r->megaCluster->isLand; },
+-      (sortFunc<Region>)[&](Region * r, Region * r2) { return false; });
++  std::unique_ptr<Diagram> diagram(vdg.compute(sites, _bbox));
++  for (auto* cell : diagram->cells) {
++    map->states.push_back(new State(names[map->states.size()], cell));
++  }
++
++  for (auto* region : regions) {
++    region->state = *std::min_element(map->states.begin(), map->states.end(),
++        [&](const State* a, const State* b) {
++          return (*region->site - a->cell->site.p).lengthSquared() <
++                 (*region->site - b->cell->site.p).lengthSquared();
++        });
++  }
+ 
+   auto sc = clusterize(
+       regions, [&](Region *r, Region *rn) { return r->state != rn->state; },
+@@ -168,7 +180,9 @@
+ 
+ 
+   for (auto sc : map->stateClusters) {
+-    if (sc->regions.size() < 200) {
++    const bool containsCenter = std::any_of(centers.begin(), centers.end(),
++        [sc](const Region* center) { return center->stateCluster == sc; });
++    if (sc->regions.size() < 200 && !containsCenter) {
+       StateCluster *oc = nullptr;
+ 
+       for (auto r : sc->regions) {
+@@ -209,9 +223,12 @@
+                      }),
+       map->stateClusters.end());
+ 
+-  for (auto r : map->regions) {
+-    if (!r->megaCluster->isLand) {
+-      continue;
++  for (auto* r : regions) {
++    for (auto* cluster : {r->megaCluster, r->cluster}) {
++      auto& states = cluster->states;
++      if (std::find(states.begin(), states.end(), r->state) == states.end()) {
++        states.push_back(r->state);
++      }
+     }
+ 
+     int sn = 0;

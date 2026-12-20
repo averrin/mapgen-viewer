@@ -1,21 +1,20 @@
-#include "mapgen/City.hpp"
-#include "mapgen/Road.hpp"
-#include "mapgen/MapGenerator.hpp"
+#pragma once
+
+#include <vector>
+
 #include <SFML/Graphics/CircleShape.hpp>
 
 class Walker {
 public:
-  Walker(City* s, MapGenerator* m);
-  void tick();
-  sf::CircleShape* shape = nullptr;
+  Walker(const std::vector<sf::Vector2f>& route, bool reverse);
+  void advance(float seconds);
+  sf::CircleShape shape{2.25f};
+
 private:
-  Road* getNextRoad();
-  MapGenerator* mapgen;
-  Road* road = nullptr;
-  int step = 0;
-  bool reverse = false;
-
-  template<typename Iter>
-  Iter select_randomly(Iter start, Iter end);
-
+  struct Waypoint {
+    sf::Vector2f position;
+    float distance;
+  };
+  std::vector<Waypoint> path;
+  float progress = 0.f;
 };

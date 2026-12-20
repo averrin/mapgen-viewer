@@ -1,3 +1,4 @@
+#include <cstdint>
 #include "mapgen/hslColor.hpp"
 const double D_EPSILON = 0.00000000000001; 
 ///Feel free to move this to your constants .h file or use it as a static constant if you don't like it here.
@@ -65,9 +66,9 @@ sf::Color HSL::TurnToRGB()
         else { arg2 = ( L + S ) - ( S * L ); }
         arg1 = 2 * L - arg2;
 
-        sf::Uint8 r =( 255 * HueToRGB( arg1, arg2, (H + 1.0/3.0 ) ) );
-        sf::Uint8 g =( 255 * HueToRGB( arg1, arg2, H ) );
-        sf::Uint8 b =( 255 * HueToRGB( arg1, arg2, (H - 1.0/3.0 ) ) );
+        std::uint8_t r =( 255 * HueToRGB( arg1, arg2, (H + 1.0/3.0 ) ) );
+        std::uint8_t g =( 255 * HueToRGB( arg1, arg2, H ) );
+        std::uint8_t b =( 255 * HueToRGB( arg1, arg2, (H - 1.0/3.0 ) ) );
         sf::Color C(r,g,b);
         return C;
     }

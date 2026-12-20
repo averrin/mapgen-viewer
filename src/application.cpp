@@ -1,510 +1,648 @@
-#include "mapgen/Painter.hpp"
+#include "mapgen/Application.hpp"
+#include "mapgen/Gui.hpp"
 #include "mapgen/InfoWindow.hpp"
 #include "mapgen/ObjectsWindow.hpp"
+#include "mapgen/Painter.hpp"
 #include "mapgen/SimulationWindow.hpp"
 #include "mapgen/WeatherWindow.hpp"
-#include <imgui-SFML.h>
+
+#include <SFML/Window/Event.hpp>
+#include <SFML/Window/Mouse.hpp>
 #include <imgui.h>
 
-class Application {
-  std::string VERSION;
-  MapGenerator *mapgen;
-  std::thread generator;
-  sf::RenderWindow *window;
-  Painter *painter;
-  InfoWindow *infoWindow;
-  ObjectsWindow *objectsWindow;
-  SimulationWindow *simulationWindow;
-  WeatherWindow *weatherWindow;
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <iostream>
+#include <iterator>
+#include <stdexcept>
 
-  int relax = 0;
-  int octaves;
-  float freq;
-  int nPoints;
-  int seed;
-  int t = 0;
-  bool showUI = true;
-  bool getScreenshot = false;
-  bool ready = false;
-  Region *lockedRegion = nullptr;
-  Region *rulerRegion = nullptr;
-  bool lock = false;
-
-public:
-  Application(std::string v) : VERSION(v) {
-    sf::ContextSettings settings;
-    settings.antialiasingLevel = 8;
-    ImGui::CreateContext();
-
-    ImGuiIO &io = ImGui::GetIO();
-    io.Fonts->AddFontFromFileTTF("./font.ttf", 15.0f);
-
-#ifdef _WIN32
-    window = new sf::RenderWindow(sf::VideoMode(1600, 900), "",
-                                  sf::Style::Default, settings);
-#else
-    window = new sf::RenderWindow(sf::VideoMode::getDesktopMode(), "",
-                                  sf::Style::Default, settings);
+#ifdef __linux__
+#include <X11/Xlib.h>
+#undef None
 #endif
 
-    window->setVerticalSyncEnabled(true);
-    ImGui::SFML::Init(*window);
-    char windowTitle[255] = "MapGen";
+namespace {
+constexpr const char* zoomLevels[] = {"World", "Regional", "Local"};
 
-    window->setTitle(windowTitle);
-    window->resetGLStates();
-
-    initMapGen();
-    painter = new Painter(window, mapgen, VERSION);
-    generator = std::thread([&]() {});
-    regen();
-
-    infoWindow = new InfoWindow(window);
-    objectsWindow = new ObjectsWindow(window, mapgen);
-    simulationWindow = new SimulationWindow(window, mapgen);
-    weatherWindow = new WeatherWindow(window, mapgen);
-  }
-
-  void regen() {
-    if (generator.joinable())
-      generator.join();
-    generator = std::thread([&]() {
-      lockedRegion = nullptr;
-      rulerRegion = nullptr;
-      lock = false;
-      ready = false;
-      mapgen->update();
-      seed = mapgen->getSeed();
-      relax = mapgen->getRelax();
-      ready = mapgen->ready;
-      painter->invalidate(true);
-    });
-  }
-
-  void resetSimulation() {
-    if (generator.joinable()) {
-      generator.join();
+sf::Vector2u displayPixels() {
+#ifdef __linux__
+  std::unique_ptr<Display, decltype(&XCloseDisplay)> display(XOpenDisplay(nullptr), XCloseDisplay);
+  if (display) {
+    XWindowAttributes root{};
+    if (XGetWindowAttributes(display.get(), DefaultRootWindow(display.get()), &root)) {
+      return {static_cast<unsigned>(root.width), static_cast<unsigned>(root.height)};
     }
-    generator = std::thread([&]() {
-      ready = false;
+  }
+#endif
+  return sf::VideoMode::getDesktopMode().size;
+}
+}
+
+Application::Application(const std::filesystem::path& assets, const std::string& version,
+                         float uiScale, bool fillDisplay)
+    : fillDisplay(fillDisplay) {
+  sf::ContextSettings settings;
+  settings.antiAliasingLevel = 4;
+  const auto desktop = sf::VideoMode::getDesktopMode();
+  const sf::VideoMode mode = fillDisplay ? sf::VideoMode(displayPixels()) :
+      sf::VideoMode({std::min(desktop.size.x, 1600u), std::min(desktop.size.y, 1000u)});
+  const auto style = fillDisplay ? sf::Style::None : sf::Style::Default;
+  window.create(mode, "MapGen", style, sf::State::Windowed, settings);
+  if (fillDisplay) {
+    window.setPosition({0, 0});
+    window.requestFocus();
+  }
+  if (!window.isOpen()) {
+    throw std::runtime_error("Could not open the MapGen window");
+  }
+  window.setVerticalSyncEnabled(true);
+
+  gui = std::make_unique<Gui>(window, assets / "font.ttf", uiScale);
+  const auto size = window.getSize();
+  mapgen = std::make_unique<MapGenerator>(size.x, size.y);
+  const auto now = std::chrono::system_clock::now().time_since_epoch();
+  seed = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+  mapgen->setSeed(seed);
+  octaves = mapgen->getOctaveCount();
+  freq = mapgen->getFrequency();
+  nPoints = mapgen->getPointCount();
+
+  painter = std::make_unique<Painter>(&window, mapgen.get(), administration, version, assets, uiScale);
+  infoWindow = std::make_unique<InfoWindow>(&window);
+  objectsWindow = std::make_unique<ObjectsWindow>(mapgen.get(), administration);
+  simulationWindow = std::make_unique<SimulationWindow>(&window, mapgen.get());
+  weatherWindow = std::make_unique<WeatherWindow>(&window, mapgen.get());
+}
+
+Application::~Application() {
+  if (backgroundJob.valid()) {
+    backgroundJob.wait();
+  }
+}
+
+void Application::startJob(Job job) {
+  panButton.reset();
+  inspectedGroup = nullptr;
+  inspectedRegions.clear();
+  switch (job) {
+  case Job::Generate:
+  case Job::Randomize: {
+    jobLabel = "Generating map";
+    hoveredRegion = nullptr;
+    lockedRegion = nullptr;
+    rulerRegion = nullptr;
+    lock = false;
+    objectsWindow = std::make_unique<ObjectsWindow>(mapgen.get(), administration);
+    const auto size = window.getSize();
+    const sf::Vector2u mapSize{std::max(size.x, 3u), std::max(size.y, 3u)};
+    painter->resetMap(mapSize);
+    exportMessage.clear();
+    mapgen->setSize(mapSize.x, mapSize.y);
+    break;
+  }
+  case Job::Simulate:
+    painter->resetRoutes();
+    jobLabel = "Running simulation";
+    break;
+  case Job::ResetSimulation:
+    painter->resetRoutes();
+    jobLabel = "Resetting simulation";
+    break;
+  }
+
+  jobProgress = {};
+  backgroundJob = std::async(std::launch::async, [this, job] {
+    const auto publish = [this](MapProgress progress) {
+      std::scoped_lock lock(progressMutex);
+      jobProgress = progress;
+    };
+    switch (job) {
+    case Job::Randomize:
+      mapgen->seed();
+      [[fallthrough]];
+    case Job::Generate: {
+      std::size_t phases = 1;
+      mapgen->update([&](MapProgress step) {
+        phases = ++step.totalPhases;
+        if (step.completedPhases + 1 < phases) publish(step);
+      });
+      publish({"Dividing countries into provinces", phases - 1, phases});
+      administration.rebuild(*mapgen->map);
+      publish({"Map ready", phases, phases});
+      break;
+    }
+    case Job::Simulate:
+      mapgen->startSimulation(publish);
+      break;
+    case Job::ResetSimulation:
+      publish({"Clearing simulation results", 0, 1});
       mapgen->simulator->resetAll();
-      ready = mapgen->ready;
-      painter->invalidate(true);
-    });
+      publish({"Reset complete", 1, 1});
+      break;
+    }
+  });
+}
+
+void Application::finishJob() {
+  backgroundJob.get();
+  seed = mapgen->getSeed();
+  painter->invalidate();
+}
+
+void Application::processEvent(const sf::Event& event) {
+  gui->processEvent(event);
+  if (event.is<sf::Event::Closed>()) {
+    closeRequested = true;
+  } else if (event.is<sf::Event::FocusLost>()) {
+    panButton.reset();
+  } else if (const auto* resized = event.getIf<sf::Event::Resized>()) {
+    if (resized->size.x > 0 && resized->size.y > 0) painter->resizeCamera();
+  } else if (const auto* pressed = event.getIf<sf::Event::KeyPressed>()) {
+    if (!gui->capturesKeyboard()) processKey(pressed->code);
+  } else if (const auto* released = event.getIf<sf::Event::MouseButtonReleased>()) {
+    if (panButton == released->button) panButton.reset();
+  } else if (!backgroundJob.valid()) {
+    if (const auto* moved = event.getIf<sf::Event::MouseMoved>(); moved && panButton) {
+      painter->pan(sf::Vector2f(lastPanPixel - moved->position));
+      lastPanPixel = moved->position;
+    } else if (!gui->capturesMouse()) {
+      if (const auto* wheel = event.getIf<sf::Event::MouseWheelScrolled>()) {
+        if (wheel->wheel == sf::Mouse::Wheel::Vertical) {
+          painter->zoomAt(wheel->delta, sf::Vector2f(wheel->position));
+        }
+      } else if (const auto* clicked = event.getIf<sf::Event::MouseButtonPressed>()) {
+        if (clicked->button == sf::Mouse::Button::Left ||
+            clicked->button == sf::Mouse::Button::Middle) {
+          panButton = clicked->button;
+          lastPanPixel = clicked->position;
+        } else if (clicked->button == sf::Mouse::Button::Right && painter->info) {
+          lock = !lock;
+          lockedRegion = lock ? mapgen->getRegion(nullptr, window.mapPixelToCoords(clicked->position))
+                              : nullptr;
+        }
+      }
+    }
+  }
+}
+
+void Application::processKey(sf::Keyboard::Key key) {
+  using Key = sf::Keyboard::Key;
+  if (key == Key::Escape) {
+    closeRequested = true;
+    return;
+  }
+  if (backgroundJob.valid()) {
+    return;
   }
 
-  void simulate() {
-    if (generator.joinable()) {
-      generator.join();
+  const sf::Vector2f center = sf::Vector2f(window.getSize()) / 2.f;
+  constexpr float movePixels = 48.f;
+  switch (key) {
+  case Key::Left:
+    painter->pan({-movePixels, 0.f});
+    break;
+  case Key::Right:
+    painter->pan({movePixels, 0.f});
+    break;
+  case Key::Up:
+    painter->pan({0.f, -movePixels});
+    break;
+  case Key::Down:
+    painter->pan({0.f, movePixels});
+    break;
+  case Key::Equal:
+  case Key::Add:
+    painter->zoomAt(1.f, center);
+    break;
+  case Key::Hyphen:
+  case Key::Subtract:
+    painter->zoomAt(-1.f, center);
+    break;
+  case Key::Home:
+    painter->resetCamera();
+    break;
+  case Key::R:
+    pendingJob = Job::Randomize;
+    break;
+  case Key::L:
+    pendingJob = Job::Simulate;
+    break;
+  case Key::M:
+    rulerRegion = rulerRegion ? nullptr :
+        mapgen->getRegion(nullptr, window.mapPixelToCoords(sf::Mouse::getPosition(window)));
+    break;
+  case Key::P:
+    painter->roads = !painter->roads;
+    painter->invalidate();
+    break;
+  case Key::I:
+    painter->info = !painter->info;
+    focusInspector = painter->info;
+    break;
+  case Key::V:
+    painter->verbose = !painter->verbose;
+    painter->invalidate();
+    break;
+  case Key::U:
+    showUI = !showUI;
+    break;
+  case Key::H:
+    painter->temp = true;
+    painter->labels = false;
+    painter->locations = false;
+    showUI = false;
+    painter->invalidate();
+    break;
+  case Key::W:
+    painter->showWalkers = !painter->showWalkers;
+    break;
+  case Key::S:
+    saveImage = true;
+    break;
+  case Key::N:
+    painter->labels = !painter->labels;
+    painter->invalidate();
+    break;
+  case Key::B:
+    painter->blur = !painter->blur;
+    painter->invalidate();
+    break;
+  case Key::A:
+    painter->areas = !painter->areas;
+    painter->invalidate();
+    break;
+  case Key::T:
+    painter->useTextures = !painter->useTextures;
+    painter->invalidate();
+    break;
+  default:
+    break;
+  }
+}
+
+void Application::drawControls() {
+  const float fps = ImGui::GetIO().Framerate;
+  ImGui::Text("%.1f FPS", fps);
+  int detail = static_cast<int>(painter->detail());
+  ImGui::SetNextItemWidth(ImGui::GetFontSize() * 9.f);
+  if (ImGui::Combo("Zoom level", &detail, zoomLevels, IM_ARRAYSIZE(zoomLevels))) {
+    painter->setDetail(static_cast<MapDetail>(detail));
+  }
+  ImGui::Text("Zoom %.2fx", painter->zoom());
+  ImGui::SameLine();
+  if (ImGui::Button("Fit map")) painter->resetCamera();
+  ImGui::Separator();
+  if (ImGui::Button("Run simulation")) {
+    pendingJob = Job::Simulate;
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Save PNG")) {
+    saveImage = true;
+  }
+  if (!exportMessage.empty()) {
+    ImGui::TextWrapped("%s", exportMessage.c_str());
+  }
+
+  if (ImGui::TreeNode("Settings")) {
+
+    if (ImGui::InputInt("Seed", &seed)) {
+      mapgen->setSeed(seed);
     }
-    generator = std::thread([&]() {
-      ready = false;
-      mapgen->startSimulation();
+
+    const char *templates[] = {"basic", "archipelago", "new"};
+    if (ImGui::Combo("Map template", &mapTemplate, templates, 3)) {
+      mapgen->setMapTemplate(templates[mapTemplate]);
+    }
+
+    if (ImGui::SliderInt("Height octaves", &octaves, 1, 10)) {
+      mapgen->setOctaveCount(octaves);
+    }
+
+    if (ImGui::SliderFloat("Height freq", &freq, 0.001, 2.f)) {
+      mapgen->setFrequency(freq);
+    }
+
+    if (ImGui::InputInt("Points", &nPoints)) {
+      if (nPoints < 5) {
+        nPoints = 5;
+      }
+      mapgen->setPointCount(nPoints);
+    }
+
+    if (ImGui::Button("Random")) {
+      pendingJob = Job::Randomize;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Update")) {
+      pendingJob = Job::Generate;
+    }
+
+    ImGui::TreePop();
+  }
+  if (ImGui::TreeNode("Special layers")) {
+    if (ImGui::Checkbox("Edges", &painter->edges)) {
       painter->invalidate();
-      ready = mapgen->ready;
-      painter->invalidate(true);
-    });
-  }
-
-  void initMapGen() {
-    seed = std::chrono::system_clock::now().time_since_epoch().count();
-    mapgen = new MapGenerator(window->getSize().x, window->getSize().y);
-    // mapgen->setSeed(38007851);
-	mapgen->setSeed(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-    octaves = mapgen->getOctaveCount();
-    freq = mapgen->getFrequency();
-    nPoints = mapgen->getPointCount();
-    relax = mapgen->getRelax();
-  }
-
-  void processEvent(sf::Event event) {
-    sf::Vector2<float> pos =
-        window->mapPixelToCoords(sf::Mouse::getPosition(*window));
-    ImGui::SFML::ProcessEvent(event);
-
-    switch (event.type) {
-    case sf::Event::KeyPressed:
-      switch (event.key.code) {
-      case sf::Keyboard::R:
-        mapgen->seed();
-        regen();
-        break;
-      case sf::Keyboard::Escape:
-        window->close();
-        break;
-      case sf::Keyboard::L:
-        simulate();
-        break;
-      case sf::Keyboard::M:
-        rulerRegion = rulerRegion == nullptr ? mapgen->getRegion(nullptr, pos) : nullptr;
-        break;
-      case sf::Keyboard::P:
-        painter->roads = !painter->roads;
-        painter->invalidate();
-        break;
-      case sf::Keyboard::I:
-        painter->info = !painter->info;
-        break;
-      case sf::Keyboard::V:
-        painter->verbose = !painter->verbose;
-        painter->invalidate(true);
-        break;
-      case sf::Keyboard::U:
-        showUI = !showUI;
-        break;
-      case sf::Keyboard::H:
-        // painter->heights = true;
-        // painter->hum = true;
-        painter->temp = true;
-        painter->labels = false;
-        painter->locations = false;
-        showUI = false;
-        painter->invalidate(true);
-        break;
-      case sf::Keyboard::S:
-        showUI = false;
-        getScreenshot = true;
-        break;
-      case sf::Keyboard::W:
-        // painter->showWalkers = !painter->showWalkers;
-        // painter->layers->getLayer("water")->damaged = true;
-        painter->wind = !painter->wind;
-        painter->invalidate(true);
-        break;
-      case sf::Keyboard::N:
-        painter->labels = !painter->labels;
-        painter->invalidate();
-        break;
-      case sf::Keyboard::B:
-        painter->blur = !painter->blur;
-        painter->invalidate();
-        break;
-      case sf::Keyboard::T:
-        painter->useTextures = !painter->useTextures;
-        painter->invalidate();
-        break;
-      }
-      break;
-    case sf::Event::Closed:
-      window->close();
-      break;
-    case sf::Event::Resized:
-      mapgen->setSize(window->getSize().x, window->getSize().y);
-      // mapgen->update();
+    }
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Heights", &painter->heights)) {
       painter->invalidate();
-      break;
-    case sf::Event::MouseButtonPressed:
-      if (event.mouseButton.button == sf::Mouse::Right && painter->info) {
-        lock = !lock;
-      }
-      break;
     }
+
+    if (ImGui::Checkbox("Minerals", &painter->minerals)) {
+      painter->invalidate();
+    }
+    ImGui::TreePop();
   }
 
-  void drawMainWindow() {
-    ImGui::Begin("MapGen");
-    // ImGui::BeginTabBar("##MainTabBar");
+  if (ImGui::TreeNode("Info toggles")) {
+    if (ImGui::Checkbox("City and landmark icons", &painter->locations)) {
+      painter->invalidate();
+    }
+    if (ImGui::Checkbox("States", &painter->states)) {
+      painter->invalidate();
+    }
+    if (ImGui::Checkbox("State areas", &painter->areas)) {
+      painter->invalidate();
+    }
+    if (ImGui::Checkbox("Roads", &painter->roads)) {
+      painter->invalidate();
+    }
+    ImGui::Checkbox("Route markers", &painter->showWalkers);
+    if (ImGui::Checkbox("Labels", &painter->labels)) {
+      painter->invalidate();
+    }
+    if (ImGui::Checkbox("Experimental textures", &painter->useTextures)) {
+      painter->invalidate();
+    }
+    if (ImGui::Checkbox("Use cache map", &painter->useCacheMap)) {
+      painter->invalidate();
+    }
+    if (ImGui::Checkbox("Sea routes", &painter->showSeaRoutes)) {
+      painter->invalidate();
+    }
+    if (ImGui::Checkbox("Water blur", &painter->blur)) {
+      painter->invalidate();
+    }
 
-    // ImGui::DrawTabsBackground();
-
-    // TODO: move to separate file
-    // if (ImGui::AddTab("Generation")) {
-      ImGui::Text("Application average %.3f ms/frame (%.1f FPS)",
-                  1000.0f / ImGui::GetIO().Framerate, ImGui::GetIO().Framerate);
-
-      ImGui::Text("Window size: w:%d h:%d", window->getSize().x,
-                  window->getSize().y);
-
-      ImGui::Text("\n");
-      ImGui::Text("Controls:");
-      if (ImGui::TreeNode("Settings")) {
-
-        if (ImGui::InputInt("Seed", &seed)) {
-          mapgen->setSeed(seed);
-        }
-
-        const char *templates[] = {"basic", "archipelago", "new"};
-        if (ImGui::Combo("Map template", &t, templates, 3)) {
-          mapgen->setMapTemplate(templates[t]);
-        }
-
-        if (ImGui::SliderInt("Height octaves", &octaves, 1, 10)) {
-          mapgen->setOctaveCount(octaves);
-        }
-
-        if (ImGui::SliderFloat("Height freq", &freq, 0.001, 2.f)) {
-          mapgen->setFrequency(freq);
-        }
-
-        if (ImGui::InputInt("Points", &nPoints)) {
-          if (nPoints < 5) {
-            nPoints = 5;
-          }
-          mapgen->setPointCount(nPoints);
-        }
-
-        if (ImGui::Button("Random")) {
-          mapgen->seed();
-          regen();
-        }
-        ImGui::SameLine(120);
-        if (ImGui::Button("Update")) {
-          regen();
-        }
-
-        ImGui::TreePop();
-      }
-      if (ImGui::TreeNode("Special layers")) {
-        if (ImGui::Checkbox("Edges", &painter->edges)) {
-          painter->invalidate(true);
-        }
-        ImGui::SameLine(120);
-        if (ImGui::Checkbox("Heights", &painter->heights)) {
-          painter->invalidate(true);
-        }
-
-        if (ImGui::Checkbox("Minerals", &painter->minerals)) {
-          painter->invalidate(true);
-        }
-        ImGui::TreePop();
-      }
-
-      if (ImGui::TreeNode("Info toggles")) {
-        if (ImGui::Checkbox("Cities & Locations*", &painter->locations)) {
-          painter->invalidate();
-        }
-        if (ImGui::Checkbox("States", &painter->states)) {
-          painter->invalidate();
-        }
-        if (ImGui::Checkbox("Roads and sea pathes*", &painter->roads)) {
-          painter->invalidate();
-        }
-        ImGui::Checkbox("Walkers*", &painter->showWalkers);
-        if (ImGui::Checkbox("Labels", &painter->labels)) {
-          painter->invalidate();
-        }
-        if (ImGui::Checkbox("Experimental textures", &painter->useTextures)) {
-          painter->invalidate(true);
-        }
-        if (ImGui::Checkbox("Use cache map", &painter->useCacheMap)) {
-          painter->invalidate();
-        }
-        if (ImGui::Checkbox("Show sea pathes", &painter->showSeaPathes)) {
-          painter->layers->getLayer("roads")->damaged = true;
-          painter->invalidate();
-        }
-        if (ImGui::Checkbox("Water blur", &painter->blur)) {
-          painter->invalidate();
-        }
-
-        ImGui::TreePop();
-      }
-      ImGui::Text("\n");
-
-      if (ImGui::Checkbox("Show verbose info", &painter->info)) {
-        // painter->invalidate();
-      }
-      ImGui::Text("\n");
-
-      ImGui::Text(
-          "\n[ESC] for exit\n[S] for save screenshot\n[R] for random "
-          "map\n[U] toggle ui\n[T] toggle textures\n[I] toggle info\n[P] "
-          "toggle pathes\n[RCLICK] toggle selection lock\n"
-          "[M] for distance ruler\n"
-          "[W] toggle walkers\n"
-          "[B] toggle water blur\n"
-          "[N] toggle labels\n"
-          "[A] show state clusters\n");
-    // }
-    ImGui::End();
-
-    ImGui::Begin("Weather");
-    weatherWindow->draw(mapgen->weather.get(), painter);
-    ImGui::End();
-
-
-    ImGui::Begin("Simulation");
-    // if (ImGui::AddTab("Simulation")) {
-      simulationWindow->draw();
-
-      if (mapgen->simulator->report != nullptr) {
-        if (ImGui::Button("Reset simulation")) {
-          resetSimulation();
-        }
-      }
-      ImGui::Text("\n");
-      if (ImGui::Button("Start simulation")) {
-        simulate();
-      }
-    ImGui::End();
-    // }
-    ImGui::Begin("Objects");
-    // if (ImGui::AddTab("Objects")) {
-      drawObjects();
-    // }
-    // ImGui::EndTabBar();
-    ImGui::End();
-
-    // ImGui::Begin("Visual layers [DEBUG]");
-    //   ImGui::SliderInt("Hue delta", &painter->hueDelta, 2, 26);
-    //   ImGui::SliderInt("Land border", &painter->landBorderHeight, 0, 12);
-    //   ImGui::SliderInt("Forrest border", &painter->forrestBorderHeight, 0, 12);
-
-
-    //   ImGui::DragFloat("Lum delta", &painter->lumDelta, 2.f, 0.5f, 50.f);
-    //   if (ImGui::Button("Apply")) painter->invalidate(true);
-
-    //   for (auto l : painter->layers->layers) {
-    //     char ln[200];
-    //     sprintf(ln, "%s [%s%s]", l->name.c_str(), l->shader == nullptr ? "_" : "#", l->mask == nullptr ? "_" : "#");
-    //     if (ImGui::Checkbox(ln, &l->enabled)) {
-    //       painter->invalidate();
-    //     }
-    //   }
-    // ImGui::End();
-
+    ImGui::TreePop();
   }
-  
-  Region *currentRegionCache = nullptr;
-
-  void drawInfo() {
-    sf::Vector2<float> pos =
-        window->mapPixelToCoords(sf::Mouse::getPosition(*window));
-
-    Region *currentRegion = mapgen->getRegion(currentRegionCache, pos);
-    currentRegionCache = currentRegion;
-    if (lock) {
-      if (lockedRegion == nullptr) {
-        lockedRegion = currentRegion;
-      } else {
-        currentRegion = lockedRegion;
-      }
-    } else {
-      lockedRegion = nullptr;
-    }
-    if (currentRegion == nullptr) {
-      return;
-    }
-
-    infoWindow->draw(currentRegion);
-    painter->drawInfo(currentRegion);
-    // painter->layers->getLayer("roads")->damaged = true;
-
-    if (rulerRegion != nullptr) {
-      sf::ConvexShape rPolygon;
-      PointList points = rulerRegion->getPoints();
-      rPolygon.setPointCount(int(points.size()));
-      for (int pi = 0; pi < int(points.size()); pi++) {
-        Point p = points[pi];
-        rPolygon.setPoint(pi, sf::Vector2f(static_cast<float>(p->x),
-                                           static_cast<float>(p->y)));
-      }
-      rPolygon.setFillColor(sf::Color::Transparent);
-      rPolygon.setOutlineColor(sf::Color::Black);
-      rPolygon.setOutlineThickness(2);
-
-      sf::CircleShape site(2.f);
-      site.setFillColor(sf::Color::Red);
-      site.setPosition(static_cast<float>(rulerRegion->site->x - 1),
-                       static_cast<float>(rulerRegion->site->y - 1));
-      window->draw(rPolygon);
-      window->draw(site);
-
-      sf::Vertex line[2];
-      line[0].position = sf::Vector2f(static_cast<float>(rulerRegion->site->x),
-                                      static_cast<float>(rulerRegion->site->y));
-      line[0].color = sf::Color::Red;
-      line[1].position =
-          sf::Vector2f(static_cast<float>(currentRegion->site->x),
-                       static_cast<float>(currentRegion->site->y));
-      line[1].color = sf::Color::Black;
-
-      window->draw(line, 2, sf::Lines);
-
-      sf::RectangleShape bg;
-      bg.setFillColor(sf::Color::Black);
-      bg.setOutlineColor(sf::Color(30,30,30));
-      bg.setOutlineThickness(1);
-
-      char mt[40];
-      sprintf(mt, "%f",
-              mg::getDistance(rulerRegion->site, currentRegion->site));
-      sf::Text mark(mt, painter->sffont);
-      mark.setCharacterSize(15);
-      mark.setFillColor(sf::Color::White);
-      // mark.setColor(sf::Color::White);
-      mark.setPosition(line[1].position + sf::Vector2f(15.f, 15.f));
-
-      bg.setSize(sf::Vector2f(mark.getGlobalBounds().width + 8, 18));
-      bg.setPosition(
-                     sf::Vector2f(line[1].position + sf::Vector2f(11.f, 15.f)));
-
-      window->draw(bg);
-      window->draw(mark);
-    }
+  if (ImGui::Checkbox("Inspect map", &painter->info)) {
+    focusInspector = painter->info;
   }
 
-  void drawObjects() {
+  if (ImGui::CollapsingHeader("Shortcuts")) {
+    ImGui::TextUnformatted(
+        "Drag or arrows  Pan\nWheel or +/-  Zoom\nHome  Fit map\n"
+        "R  Random map\nL  Start simulation\nU  Toggle panels\n"
+        "I  Inspect map\nM  Distance ruler\nRight click  Lock selection\n"
+        "P  Roads\nN  Labels\nB  Water blur\nA  State areas\nT  Textures\n"
+        "W  Route markers\nS  Save PNG\nH  Temperature\nV  Verbose layers\nEsc  Exit");
+  }
+}
+
+void Application::drawPanels() {
+  if (ImGui::Begin("MapGen")) {
+    drawControls();
+  }
+  ImGui::End();
+
+  if (ImGui::Begin("Weather")) {
+    weatherWindow->draw(mapgen->weather.get(), painter.get());
+  }
+  ImGui::End();
+
+  if (ImGui::Begin("Simulation")) {
+    simulationWindow->draw();
+    if (mapgen->simulator->report && ImGui::Button("Reset simulation")) {
+      pendingJob = Job::ResetSimulation;
+    }
+    if (ImGui::Button("Start simulation")) {
+      pendingJob = Job::Simulate;
+    }
+  }
+  ImGui::End();
+
+  if (ImGui::Begin("Objects")) {
     objectsWindow->draw();
     painter->drawObjects(objectsWindow->objectPolygons);
   }
+  ImGui::End();
+}
 
-  void serve() {
-    sf::Clock deltaClock;
+void Application::updateInspection(Region* anchor, MapDetail detail, const Province* province) {
+  const auto* city = anchor && detail != MapDetail::World ? anchor->urbanCity : nullptr;
+  const void* group = city ? static_cast<const void*>(city) : anchor;
+  if (anchor && detail == MapDetail::World) {
+    group = anchor->state ? static_cast<const void*>(anchor->state) : anchor->megaCluster;
+  } else if (anchor && detail == MapDetail::Regional && !city) {
+    group = province ? static_cast<const void*>(province) : anchor->cluster;
+  }
+  if (group == inspectedGroup && detail == inspectedDetail) return;
 
-    bool faded = false;
-    while (window->isOpen()) {
-      sf::Event event;
-      while (window->pollEvent(event)) {
-        processEvent(event);
+  inspectedGroup = group;
+  inspectedDetail = detail;
+  inspectedRegions.clear();
+  if (anchor) {
+    if (detail == MapDetail::World && anchor->state) {
+      const auto& regions = mapgen->map->regions;
+      std::copy_if(regions.begin(), regions.end(), std::back_inserter(inspectedRegions),
+                   [&](const Region* region) { return region->state == anchor->state; });
+    } else if (detail == MapDetail::World && anchor->megaCluster) {
+      inspectedRegions = anchor->megaCluster->regions;
+    } else if (city) {
+      inspectedRegions = city->builtUp;
+    } else if (detail == MapDetail::Regional && province) {
+      inspectedRegions = province->regions;
+    } else if (detail == MapDetail::Regional && anchor->cluster) {
+      inspectedRegions = anchor->cluster->regions;
+    } else {
+      inspectedRegions.push_back(anchor);
+    }
+  }
+  painter->setInspection(inspectedRegions);
+}
+
+void Application::drawInfo() {
+  if (!gui->capturesMouse() && !panButton) {
+    const auto pos = window.mapPixelToCoords(sf::Mouse::getPosition(window));
+    hoveredRegion = mapgen->getRegion(nullptr, pos);
+  }
+  auto* currentRegion = lock && lockedRegion ? lockedRegion : hoveredRegion;
+  const auto detail = painter->detail();
+  const auto* province = painter->showsProvinces() ? administration.provinceFor(currentRegion) : nullptr;
+  updateInspection(currentRegion, detail, province);
+  if (focusInspector) {
+    ImGui::SetNextWindowFocus();
+    focusInspector = false;
+  }
+  infoWindow->draw(currentRegion, detail, inspectedRegions, province);
+  if (!currentRegion) return;
+
+  painter->drawInspection(*currentRegion);
+
+  if (rulerRegion != nullptr) {
+    sf::ConvexShape rPolygon;
+    PointList points = rulerRegion->getPoints();
+    rPolygon.setPointCount(int(points.size()));
+    for (int pi = 0; pi < int(points.size()); pi++) {
+      Point p = points[pi];
+      rPolygon.setPoint(pi, sf::Vector2f(static_cast<float>(p->x),
+                                         static_cast<float>(p->y)));
+    }
+    rPolygon.setFillColor(sf::Color::Transparent);
+    rPolygon.setOutlineColor(sf::Color::Black);
+    rPolygon.setOutlineThickness(2);
+
+    sf::CircleShape site(2.f);
+    site.setFillColor(sf::Color::Red);
+    site.setPosition({static_cast<float>(rulerRegion->site->x - 1),
+                     static_cast<float>(rulerRegion->site->y - 1)});
+    window.draw(rPolygon);
+    window.draw(site);
+
+    sf::Vertex line[2];
+    line[0].position = sf::Vector2f(static_cast<float>(rulerRegion->site->x),
+                                    static_cast<float>(rulerRegion->site->y));
+    line[0].color = sf::Color::Red;
+    line[1].position =
+        sf::Vector2f(static_cast<float>(currentRegion->site->x),
+                     static_cast<float>(currentRegion->site->y));
+    line[1].color = sf::Color::Black;
+
+    window.draw(line, 2, sf::PrimitiveType::Lines);
+
+    sf::RectangleShape bg;
+    bg.setFillColor(sf::Color::Black);
+    bg.setOutlineColor(sf::Color(30,30,30));
+    bg.setOutlineThickness(1);
+
+    char mt[40];
+    sprintf(mt, "%f",
+            mg::getDistance(rulerRegion->site, currentRegion->site));
+    sf::Text mark(painter->sffont, mt);
+    mark.setCharacterSize(15);
+    mark.setFillColor(sf::Color::White);
+    // mark.setColor(sf::Color::White);
+    mark.setPosition(line[1].position + sf::Vector2f(15.f, 15.f));
+
+    bg.setSize(sf::Vector2f(mark.getGlobalBounds().size.x + 8, 18));
+    bg.setPosition(
+                   sf::Vector2f(line[1].position + sf::Vector2f(11.f, 15.f)));
+
+    window.draw(bg);
+    window.draw(mark);
+  }
+}
+
+
+void Application::saveMapImage() {
+  std::string stem = std::to_string(seed);
+  if (painter->hum) {
+    stem += "-hum";
+  } else if (painter->temp) {
+    stem += "-temp";
+  }
+
+  std::filesystem::path path = stem + ".png";
+  std::error_code error;
+  for (int suffix = 2; std::filesystem::exists(path, error) && !error; ++suffix) {
+    path = stem + "-" + std::to_string(suffix) + ".png";
+  }
+
+  if (!error && painter->saveScreenshot(path)) {
+    exportMessage = "Saved " + path.string();
+    std::cout << exportMessage << std::endl;
+  } else {
+    exportMessage = "Could not save " + path.string();
+    std::cerr << exportMessage << std::endl;
+  }
+}
+
+void Application::drawJobProgress() {
+  MapProgress progress;
+  {
+    std::scoped_lock lock(progressMutex);
+    progress = jobProgress;
+  }
+
+  const auto* viewport = ImGui::GetMainViewport();
+  ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Always, {0.5f, 0.5f});
+  if (ImGui::Begin("Map work", nullptr,
+      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDecoration |
+      ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
+      ImGuiWindowFlags_NoInputs)) {
+    const bool counted = progress.totalItems > 0;
+    const float stageFraction = counted
+        ? static_cast<float>(progress.completedItems) / progress.totalItems : 0.f;
+    const float overall = std::clamp(
+        (progress.completedPhases + stageFraction) / progress.totalPhases, 0.f, 1.f);
+    const ImVec2 bar{ImGui::GetFontSize() * 22.f, 0.f};
+    ImGui::TextUnformatted(jobLabel);
+    ImGui::ProgressBar(overall, bar);
+    ImGui::TextUnformatted(progress.stage);
+    if (counted) {
+      char count[64];
+      std::snprintf(count, sizeof(count), "%zu / %zu",
+                    progress.completedItems, progress.totalItems);
+      ImGui::ProgressBar(stageFraction, bar, count);
+    } else {
+      ImGui::ProgressBar(-0.1f - static_cast<float>(ImGui::GetTime()), bar, "");
+    }
+  }
+  ImGui::End();
+}
+
+void Application::run() {
+  sf::Clock delta;
+  sf::Clock displayRefresh;
+  while (!closeRequested) {
+    if (fillDisplay && displayRefresh.getElapsedTime() > sf::milliseconds(250)) {
+      displayRefresh.restart();
+      const auto size = displayPixels();
+      if (size.x > 0 && size.y > 0 && size != window.getSize()) {
+        window.setSize(size);
       }
-
-      if (!ready) {
-        if (!faded) {
-          painter->fade();
-          faded = true;
-        }
-        painter->drawLoading();
-        continue;
+    }
+    while (const auto event = window.pollEvent()) {
+      processEvent(*event);
+      if (closeRequested) {
+        break;
       }
-      faded = false;
+    }
+    if (closeRequested) {
+      break;
+    }
 
-      ImGui::SFML::Update(*window, deltaClock.restart());
+    if (backgroundJob.valid() &&
+        backgroundJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+      finishJob();
+    }
+    if (pendingJob && !backgroundJob.valid()) {
+      startJob(*pendingJob);
+      pendingJob.reset();
+    }
 
-      painter->draw();
-
+    const auto elapsed = delta.restart();
+    gui->beginFrame(elapsed);
+    gui->drawWorkspace(showUI);
+    if (backgroundJob.valid()) {
+      window.clear(sf::Color(23, 23, 23));
+      drawJobProgress();
+    } else {
+      painter->draw(elapsed, saveImage);
+      if (saveImage) {
+        saveMapImage();
+        saveImage = false;
+      }
       if (showUI) {
-        drawMainWindow();
-
+        drawPanels();
         if (painter->info) {
           drawInfo();
         }
       }
-
-      ImGui::SFML::Render(*window);
-      window->display();
-
-      // if (getScreenshot) {
-      //   char s[100];
-      //   if (!painter->hum && !painter->temp) {
-      //     sprintf(s, "%d.png", seed);
-      //   } else if (painter->hum) {
-      //     sprintf(s, "%d-hum.png", seed);
-      //   } else {
-      //     sprintf(s, "%d-temp.png", seed);
-      //   }
-      //   auto texture = painter->getScreenshot();
-      //   sf::Image screenshot = texture.copyToImage();
-      //   screenshot.saveToFile(s);
-      //   char l[255];
-      //   sprintf(l, "Screenshot created: %s\n", s);
-      //   showUI = true;
-      //   getScreenshot = false;
-      // }
     }
-
-    if (generator.joinable())
-      generator.join();
-    ImGui::SFML::Shutdown();
+    gui->render();
+    window.display();
   }
-};
+}

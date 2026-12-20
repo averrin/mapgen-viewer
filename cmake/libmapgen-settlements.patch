@@ -1,0 +1,195 @@
+--- a/include/mapgen/Region.hpp
++++ b/include/mapgen/Region.hpp
+@@ -35,6 +35,8 @@
+   float nice = 0.f;
+   float windForce = 0.f;
+   City* city = nullptr;
++  City* urbanCity = nullptr;
++  float fishery = 0.f;
+   std::vector<Region*> neighbors;
+   bool hasRoad = false;
+   int traffic = 0;
+--- a/include/mapgen/City.hpp
++++ b/include/mapgen/City.hpp
+@@ -19,6 +19,7 @@
+   int population = 1000;
+   float wealth = 1.f;
+   unsigned int foodImported = 0;
++  std::vector<Region*> builtUp;
+   std::vector<Road*> roads;
+   std::map<City*,float> cache;
+   float getPrice(Package* p);
+--- a/include/mapgen/Location.hpp
++++ b/include/mapgen/Location.hpp
+@@ -11,7 +11,10 @@
+   TRADE,
+   LIGHTHOUSE,
+   CAVE,
+-  FORT
++  FORT,
++  FISHERY,
++  FARMSTEAD,
++  INN
+ };
+ 
+ class Location {
+--- a/src/Location.cpp
++++ b/src/Location.cpp
+@@ -28,6 +28,15 @@
+   case FORT:
+     typeName = "Fort";
+     break;
++  case FISHERY:
++    typeName = "Fishing village";
++    break;
++  case FARMSTEAD:
++    typeName = "Farmstead";
++    break;
++  case INN:
++    typeName = "Roadside inn";
++    break;
+   }
+ 
+ }
+--- a/include/mapgen/Map.hpp
++++ b/include/mapgen/Map.hpp
+@@ -6,6 +6,7 @@
+ #include "Road.hpp"
+ #include "micropather.h"
+ #include <cstring>
++#include <memory>
+ 
+ class Map : public micropather::Graph {
+ public:
+@@ -20,6 +21,8 @@
+   std::vector<River *> rivers;
+   std::vector<City *> cities;
+   std::vector<Location *> locations;
++  std::vector<std::unique_ptr<Location>> roadsideLocations;
++  sf::Vector2<double> worldSize;
+   std::vector<Road *> roads;
+   std::map<std::pair<Location*, Location*>, Road*> roadMap;
+ 
+--- a/src/City.cpp
++++ b/src/City.cpp
+@@ -8,6 +8,8 @@
+ City::City(Region *r, std::string n, LocationType t)
+     : Location::Location(r, n, t), isCapital(false) {
+   region->city = this;
++  region->urbanCity = this;
++  builtUp.push_back(region);
+ }
+ 
+ Package *City::makeGoods(int y) {
+@@ -16,6 +18,11 @@
+   switch (type) {
+   case AGRO:
+     p = region->nice * economyVars->PACKAGES_PER_NICE * population *
++        economyVars->PACKAGES_AGRO_POPULATION_MODIFIER;
++    goods = new Package(this, AGROCULTURE, p);
++    break;
++  case FISHERY:
++    p = region->fishery * economyVars->PACKAGES_PER_NICE * population *
+         economyVars->PACKAGES_AGRO_POPULATION_MODIFIER;
+     goods = new Package(this, AGROCULTURE, p);
+     break;
+@@ -33,7 +40,7 @@
+     return static_cast<unsigned int>(population * std::max(0.f, consumption - localProduction));
+   };
+   const auto food = demand(economyVars->CONSUME_AGRO_POPULATION_MODIFIER,
+-                           region->nice * economyVars->AGRO_POPULATION_PRODUCE);
++                           std::max(region->nice, region->fishery) * economyVars->AGRO_POPULATION_PRODUCE);
+   const auto minerals = demand(economyVars->CONSUME_MINERALS_POPULATION_MODIFIER,
+                                region->minerals * economyVars->MINERALS_POPULATION_PRODUCE);
+ 
+--- a/src/MapGenerator.cpp
++++ b/src/MapGenerator.cpp
+@@ -2,6 +2,7 @@
+ #include "mapgen/Biom.hpp"
+ #include "mapgen/Map.hpp"
+ #include "mapgen/names.hpp"
++#include "mapgen/Settlements.hpp"
+ #include "mapgen/utils.hpp"
+ #include "rang.hpp"
+ #include <VoronoiDiagramGenerator.h>
+@@ -356,6 +357,7 @@
+   }
+ 
+   map = new Map();
++  map->worldSize = {static_cast<double>(_w), static_cast<double>(_h)};
+   simulator = new Simulator(map, _seed);
+   weather = std::make_unique<WeatherManager>();
+ 
+@@ -605,6 +607,7 @@
+     }
+   }
+   std::shuffle(map->cities.begin(), map->cities.end(), *_gen);
++  foundFishingVillages(*map, *_gen);
+ }
+ 
+ void MapGenerator::makeMinerals() {
+--- a/src/Simulator.cpp
++++ b/src/Simulator.cpp
+@@ -5,6 +5,7 @@
+ #include "mapgen/Region.hpp"
+ #include "mapgen/Report.hpp"
+ #include "mapgen/names.hpp"
++#include "mapgen/Settlements.hpp"
+ #include "mapgen/utils.hpp"
+ #include <atomic>
+ #include <cstring>
+@@ -37,7 +38,7 @@
+ }
+ 
+ namespace {
+-constexpr std::size_t simulationPhases = 6;
++constexpr std::size_t simulationPhases = 7;
+ 
+ double marketAccess(const City& city) {
+   return std::min(1.0, std::log1p(std::max(city.region->traffic, 0)) / 6.0);
+@@ -53,7 +54,8 @@
+   for (const auto* region : map.regions) {
+     if (!region->state || !region->megaCluster->isLand || region->biom == biom::LAKE) continue;
+     // Fertile countryside supports more urban residents. Pasture and fisheries contribute too.
+-    const double productivity = 0.18 + region->biom.feritlity * 0.72 + region->nice * 0.10;
++    const double productivity = 0.18 + region->biom.feritlity * 0.72 +
++                                region->nice * 0.10 + region->fishery * 0.12;
+     markets[region->state].food += 240.0 * cellScale * productivity;
+   }
+   for (std::size_t i = 0; i < map.cities.size(); ++i) {
+@@ -111,6 +113,9 @@
+   simulateEconomy(progress);
+   if (progress) progress({"Upgrading cities", 5, simulationPhases});
+   upgradeCities();
++  rebuildUrbanFootprints(*map);
++  if (progress) progress({"Founding roadside settlements", 6, simulationPhases});
++  foundRoadsideSettlements(*map, *_gen);
+   if (progress) progress({"Simulation ready", simulationPhases, simulationPhases});
+ }
+ 
+@@ -147,6 +152,8 @@
+       r->city = nullptr;
+     }
+   }
++  map->roadsideLocations.clear();
++  rebuildUrbanFootprints(*map);
+   if (map->roads.size() > 0) {
+     fixRoads();
+   }
+@@ -440,6 +447,7 @@
+                  if (badPort) {
+                    --towns;
+                    c->region->city = nullptr;
++                   c->region->urbanCity = nullptr;
+                    c->region->location = nullptr;
+ 
+                    auto& cc = c->region->megaCluster->cities;
+@@ -543,7 +551,7 @@
+     for (auto state : mc->states) {
+       regions = filterObjects(mc->regions,
+                               (filterFunc<Region>)[&](Region * region) {
+-                                bool cond = region->stateBorder &&
++                                bool cond = !region->location && region->stateBorder &&
+                                             !region->seaBorder &&
+                                             region->state == state;
+                                 // if (cond && std::none_of(cache.begin(),

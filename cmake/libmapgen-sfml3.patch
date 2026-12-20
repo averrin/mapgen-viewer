@@ -1,0 +1,360 @@
+diff --git a/include/Voronoi/include/Cell.h b/include/Voronoi/include/Cell.h
+index 8d1510d..1e12544 100644
+--- a/include/Voronoi/include/Cell.h
++++ b/include/Voronoi/include/Cell.h
+@@ -1,8 +1,8 @@
+ #ifndef _CELL_H_
+ #define _CELL_H_
+ 
+-#include "Vector2.hpp"
+-#include "Rect.hpp"
++#include <SFML/System/Vector2.hpp>
++#include <SFML/Graphics/Rect.hpp>
+ #include <vector>
+ 
+ struct Cell;
+diff --git a/include/Voronoi/include/Edge.h b/include/Voronoi/include/Edge.h
+index 2b69cab..7f46d5f 100644
+--- a/include/Voronoi/include/Edge.h
++++ b/include/Voronoi/include/Edge.h
+@@ -1,7 +1,7 @@
+ #ifndef _EDGE_H_
+ #define _EDGE_H_
+ 
+-#include "Vector2.hpp"
++#include <SFML/System/Vector2.hpp>
+ 
+ struct Site;
+ 
+diff --git a/include/Voronoi/src/BeachLine.cpp b/include/Voronoi/src/BeachLine.cpp
+index 42274aa..04dd1c5 100644
+--- a/include/Voronoi/src/BeachLine.cpp
++++ b/include/Voronoi/src/BeachLine.cpp
+@@ -1,5 +1,5 @@
+ #include "../include/VoronoiDiagramGenerator.h"
+-#include "Vector2.hpp"
++#include <SFML/System/Vector2.hpp>
+ #include "BeachLine.h"
+ #include "../include/Cell.h"
+ #include "Epsilon.h"
+diff --git a/include/Voronoi/src/Cell.cpp b/include/Voronoi/src/Cell.cpp
+index b170b47..ab77a4e 100644
+--- a/include/Voronoi/src/Cell.cpp
++++ b/include/Voronoi/src/Cell.cpp
+@@ -42,7 +42,7 @@ sf::Rect<double> Cell::getBoundingBox() {
+ 		if (vy > ymax) ymax = vy;
+ 	}
+ 
+-    return{ xmin, ymin, xmax - xmin, ymax - ymin };
++    return {{xmin, ymin}, {xmax - xmin, ymax - ymin}};
+ }
+ 
+ std::vector<HalfEdge*> Cell::getEdges() {
+diff --git a/include/Voronoi/src/CircleEventQueue.cpp b/include/Voronoi/src/CircleEventQueue.cpp
+index 6516beb..74f070e 100644
+--- a/include/Voronoi/src/CircleEventQueue.cpp
++++ b/include/Voronoi/src/CircleEventQueue.cpp
+@@ -1,4 +1,4 @@
+-#include "Vector2.hpp"
++#include <SFML/System/Vector2.hpp>
+ #include "CircleEventQueue.h"
+ #include "../include/Cell.h"
+ 
+diff --git a/include/Voronoi/src/Diagram.cpp b/include/Voronoi/src/Diagram.cpp
+index 424016d..4425de5 100644
+--- a/include/Voronoi/src/Diagram.cpp
++++ b/include/Voronoi/src/Diagram.cpp
+@@ -91,26 +91,26 @@ bool Diagram::connectEdge(Edge* edge, sf::Rect<double> bbox) {
+ 	// special case: vertical line
+ 	if (ry == ly) {
+ 		// doesn't intersect with viewport
+-		if (fx < bbox.left || fx >= bbox.left + bbox.width) { return false; }
++		if (fx < bbox.position.x || fx >= bbox.position.x + bbox.size.x) { return false; }
+ 		// downward
+ 		if (lx > rx) {
+-			if (!va || va->y < bbox.top) {
+-				va = createVertex(fx, bbox.top);
++			if (!va || va->y < bbox.position.y) {
++				va = createVertex(fx, bbox.position.y);
+ 			}
+-			else if (va->y >= bbox.top + bbox.height) {
++			else if (va->y >= bbox.position.y + bbox.size.y) {
+ 				return false;
+ 			}
+-			vb = createVertex(fx, bbox.top + bbox.height);
++			vb = createVertex(fx, bbox.position.y + bbox.size.y);
+ 		}
+ 		// upward
+ 		else {
+-			if (!va || va->y > bbox.top + bbox.height) {
+-				va = createVertex(fx, bbox.top + bbox.height);
++			if (!va || va->y > bbox.position.y + bbox.size.y) {
++				va = createVertex(fx, bbox.position.y + bbox.size.y);
+ 			}
+-			else if (va->y < bbox.top) {
++			else if (va->y < bbox.position.y) {
+ 				return false;
+ 			}
+-			vb = createVertex(fx, bbox.top);
++			vb = createVertex(fx, bbox.position.y);
+ 		}
+ 	}
+ 	// closer to vertical than horizontal, connect start point to the
+@@ -118,23 +118,23 @@ bool Diagram::connectEdge(Edge* edge, sf::Rect<double> bbox) {
+ 	else if (fm < -1.0 || fm > 1.0) {
+ 		// downward
+ 		if (lx > rx) {
+-			if (!va || va->y < bbox.top) {
+-				va = createVertex((bbox.top - fb) / fm, bbox.top);
++			if (!va || va->y < bbox.position.y) {
++				va = createVertex((bbox.position.y - fb) / fm, bbox.position.y);
+ 			}
+-			else if (va->y >= bbox.top + bbox.height) {
++			else if (va->y >= bbox.position.y + bbox.size.y) {
+ 				return false;
+ 			}
+-			vb = createVertex((bbox.top + bbox.height - fb) / fm, bbox.top + bbox.height);
++			vb = createVertex((bbox.position.y + bbox.size.y - fb) / fm, bbox.position.y + bbox.size.y);
+ 		}
+ 		// upward
+ 		else {
+-			if (!va || va->y > bbox.top + bbox.height) {
+-				va = createVertex((bbox.top + bbox.height - fb) / fm, bbox.top + bbox.height);
++			if (!va || va->y > bbox.position.y + bbox.size.y) {
++				va = createVertex((bbox.position.y + bbox.size.y - fb) / fm, bbox.position.y + bbox.size.y);
+ 			}
+-			else if (va->y < bbox.top) {
++			else if (va->y < bbox.position.y) {
+ 				return false;
+ 			}
+-			vb = createVertex((bbox.top - fb) / fm, bbox.top);
++			vb = createVertex((bbox.position.y - fb) / fm, bbox.position.y);
+ 		}
+ 	}
+ 	// closer to horizontal than vertical, connect start point to the
+@@ -142,23 +142,23 @@ bool Diagram::connectEdge(Edge* edge, sf::Rect<double> bbox) {
+ 	else {
+ 		// rightward
+ 		if (ly < ry) {
+-			if (!va || va->x < bbox.left) {
+-				va = createVertex(bbox.left, fm*bbox.left + fb);
++			if (!va || va->x < bbox.position.x) {
++				va = createVertex(bbox.position.x, fm*bbox.position.x + fb);
+ 			}
+-			else if (va->x >= bbox.left + bbox.width) {
++			else if (va->x >= bbox.position.x + bbox.size.x) {
+ 				return false;
+ 			}
+-			vb = createVertex(bbox.left + bbox.width, fm*bbox.left + bbox.width + fb);
++			vb = createVertex(bbox.position.x + bbox.size.x, fm*bbox.position.x + bbox.size.x + fb);
+ 		}
+ 		// leftward
+ 		else {
+-			if (!va || va->x > bbox.left + bbox.width) {
+-				va = createVertex(bbox.left + bbox.width, fm*bbox.left + bbox.width + fb);
++			if (!va || va->x > bbox.position.x + bbox.size.x) {
++				va = createVertex(bbox.position.x + bbox.size.x, fm*bbox.position.x + bbox.size.x + fb);
+ 			}
+-			else if (va->x < bbox.left) {
++			else if (va->x < bbox.position.x) {
+ 				return false;
+ 			}
+-			vb = createVertex(bbox.left, fm*bbox.left + fb);
++			vb = createVertex(bbox.position.x, fm*bbox.position.x + fb);
+ 		}
+ 	}
+ 	edge->vertA = va;
+@@ -181,7 +181,7 @@ bool Diagram::clipEdge(Edge* edge, sf::Rect<double> bbox) {
+ 	double dx = bx - ax;
+ 	double dy = by - ay;
+ 	// left
+-	double q = ax - bbox.left;
++	double q = ax - bbox.position.x;
+ 	if (dx == 0 && q<0) { return false; }
+ 	double r = -q / dx;
+ 	if (dx < 0) {
+@@ -193,7 +193,7 @@ bool Diagram::clipEdge(Edge* edge, sf::Rect<double> bbox) {
+ 		if (r > t0) { t0 = r; }
+ 	}
+ 	// right
+-	q = bbox.left + bbox.width - ax;
++	q = bbox.position.x + bbox.size.x - ax;
+ 	if (dx == 0 && q<0) { return false; }
+ 	r = q / dx;
+ 	if (dx<0) {
+@@ -205,7 +205,7 @@ bool Diagram::clipEdge(Edge* edge, sf::Rect<double> bbox) {
+ 		if (r<t1) { t1 = r; }
+ 	}
+ 	// top
+-	q = ay - bbox.top;
++	q = ay - bbox.position.y;
+ 	if (dy == 0 && q<0) { return false; }
+ 	r = -q / dy;
+ 	if (dy<0) {
+@@ -217,7 +217,7 @@ bool Diagram::clipEdge(Edge* edge, sf::Rect<double> bbox) {
+ 		if (r>t0) { t0 = r; }
+ 	}
+ 	// bottom        
+-	q = bbox.top + bbox.height - ay;
++	q = bbox.position.y + bbox.size.y - ay;
+ 	if (dy == 0 && q<0) { return false; }
+ 	r = q / dy;
+ 	if (dy<0) {
+@@ -345,10 +345,10 @@ void Diagram::closeCells(sf::Rect<double> bbox) {
+ 				bool lastBorderSegment = false;
+ 
+ 				// walk downward along left side
+-				if (eq_withEpsilon(va->x, bbox.left) && lt_withEpsilon(va->y, bbox.top + bbox.height)) {
++				if (eq_withEpsilon(va->x, bbox.position.x) && lt_withEpsilon(va->y, bbox.position.y + bbox.size.y)) {
+ 					foundEntryPoint = true;
+-					lastBorderSegment = eq_withEpsilon(vz->x, bbox.left);
+-					vb = lastBorderSegment ? vz : createVertex(bbox.left, lastBorderSegment ? vz->y : bbox.top + bbox.height);
++					lastBorderSegment = eq_withEpsilon(vz->x, bbox.position.x);
++					vb = lastBorderSegment ? vz : createVertex(bbox.position.x, lastBorderSegment ? vz->y : bbox.position.y + bbox.size.y);
+ 					edge = createBorderEdge(&cell->site, va, vb);
+ 					++iLeft;
+ 					halfEdges->insert(halfEdges->begin() + iLeft, halfEdgePool.newElement(edge, &cell->site, nullptr));
+@@ -358,10 +358,10 @@ void Diagram::closeCells(sf::Rect<double> bbox) {
+ 				}
+ 
+ 				// walk rightward along bottom side
+-				if ((!finished && foundEntryPoint) || (eq_withEpsilon(va->y, bbox.top + bbox.height) && lt_withEpsilon(va->x, bbox.left + bbox.width))) {
++				if ((!finished && foundEntryPoint) || (eq_withEpsilon(va->y, bbox.position.y + bbox.size.y) && lt_withEpsilon(va->x, bbox.position.x + bbox.size.x))) {
+ 					foundEntryPoint = true;
+-					lastBorderSegment = eq_withEpsilon(vz->y, bbox.top + bbox.height);
+-					vb = lastBorderSegment ? vz : createVertex(lastBorderSegment ? vz->x : bbox.left + bbox.width, bbox.top + bbox.height);
++					lastBorderSegment = eq_withEpsilon(vz->y, bbox.position.y + bbox.size.y);
++					vb = lastBorderSegment ? vz : createVertex(lastBorderSegment ? vz->x : bbox.position.x + bbox.size.x, bbox.position.y + bbox.size.y);
+ 					edge = createBorderEdge(&cell->site, va, vb);
+ 					++iLeft;
+ 					halfEdges->insert(halfEdges->begin() + iLeft, halfEdgePool.newElement(edge, &cell->site, nullptr));
+@@ -371,10 +371,10 @@ void Diagram::closeCells(sf::Rect<double> bbox) {
+ 				}
+ 
+ 				// walk upward along right side
+-				if ((!finished && foundEntryPoint) || (eq_withEpsilon(va->x, bbox.left + bbox.width) && gt_withEpsilon(va->y, bbox.top))) {
++				if ((!finished && foundEntryPoint) || (eq_withEpsilon(va->x, bbox.position.x + bbox.size.x) && gt_withEpsilon(va->y, bbox.position.y))) {
+ 					foundEntryPoint = true;
+-					lastBorderSegment = eq_withEpsilon(vz->x, bbox.left + bbox.width);
+-					vb = lastBorderSegment ? vz : createVertex(bbox.left + bbox.width, lastBorderSegment ? vz->y : bbox.top);
++					lastBorderSegment = eq_withEpsilon(vz->x, bbox.position.x + bbox.size.x);
++					vb = lastBorderSegment ? vz : createVertex(bbox.position.x + bbox.size.x, lastBorderSegment ? vz->y : bbox.position.y);
+ 					edge = createBorderEdge(&cell->site, va, vb);
+ 					++iLeft;
+ 					halfEdges->insert(halfEdges->begin() + iLeft, halfEdgePool.newElement(edge, &cell->site, nullptr));
+@@ -384,9 +384,9 @@ void Diagram::closeCells(sf::Rect<double> bbox) {
+ 				}
+ 
+ 				// walk leftward along top side
+-				if ((!finished && foundEntryPoint) || (eq_withEpsilon(va->y, bbox.top) && gt_withEpsilon(va->x, bbox.left))) {
+-					lastBorderSegment = eq_withEpsilon(vz->y, bbox.top);
+-					vb = lastBorderSegment ? vz : createVertex(lastBorderSegment ? vz->x : bbox.left, bbox.top);
++				if ((!finished && foundEntryPoint) || (eq_withEpsilon(va->y, bbox.position.y) && gt_withEpsilon(va->x, bbox.position.x))) {
++					lastBorderSegment = eq_withEpsilon(vz->y, bbox.position.y);
++					vb = lastBorderSegment ? vz : createVertex(lastBorderSegment ? vz->x : bbox.position.x, bbox.position.y);
+ 					edge = createBorderEdge(&cell->site, va, vb);
+ 					++iLeft;
+ 					halfEdges->insert(halfEdges->begin() + iLeft, halfEdgePool.newElement(edge, &cell->site, nullptr));
+@@ -396,8 +396,8 @@ void Diagram::closeCells(sf::Rect<double> bbox) {
+ 
+ 					// walk downward along left side
+ 					if (!finished) {
+-						lastBorderSegment = eq_withEpsilon(vz->x, bbox.left);
+-						vb = lastBorderSegment ? vz : createVertex(bbox.left, lastBorderSegment ? vz->y : bbox.top + bbox.height);
++						lastBorderSegment = eq_withEpsilon(vz->x, bbox.position.x);
++						vb = lastBorderSegment ? vz : createVertex(bbox.position.x, lastBorderSegment ? vz->y : bbox.position.y + bbox.size.y);
+ 						edge = createBorderEdge(&cell->site, va, vb);
+ 						++iLeft;
+ 						halfEdges->insert(halfEdges->begin() + iLeft, halfEdgePool.newElement(edge, &cell->site, nullptr));
+@@ -408,8 +408,8 @@ void Diagram::closeCells(sf::Rect<double> bbox) {
+ 
+ 					// walk rightward along bottom side
+ 					if (!finished) {
+-						lastBorderSegment = eq_withEpsilon(vz->y, bbox.top + bbox.height);
+-						vb = lastBorderSegment ? vz : createVertex(lastBorderSegment ? vz->x : bbox.left + bbox.width, bbox.top + bbox.height);
++						lastBorderSegment = eq_withEpsilon(vz->y, bbox.position.y + bbox.size.y);
++						vb = lastBorderSegment ? vz : createVertex(lastBorderSegment ? vz->x : bbox.position.x + bbox.size.x, bbox.position.y + bbox.size.y);
+ 						edge = createBorderEdge(&cell->site, va, vb);
+ 						++iLeft;
+ 						halfEdges->insert(halfEdges->begin() + iLeft, halfEdgePool.newElement(edge, &cell->site, nullptr));
+@@ -420,8 +420,8 @@ void Diagram::closeCells(sf::Rect<double> bbox) {
+ 
+ 					// walk upward along right side
+ 					if (!finished) {
+-						lastBorderSegment = eq_withEpsilon(vz->x, bbox.left + bbox.width);
+-						vb = lastBorderSegment ? vz : createVertex(bbox.left + bbox.width, lastBorderSegment ? vz->y : bbox.top);
++						lastBorderSegment = eq_withEpsilon(vz->x, bbox.position.x + bbox.size.x);
++						vb = lastBorderSegment ? vz : createVertex(bbox.position.x + bbox.size.x, lastBorderSegment ? vz->y : bbox.position.y);
+ 						edge = createBorderEdge(&cell->site, va, vb);
+ 						++iLeft;
+ 						halfEdges->insert(halfEdges->begin() + iLeft, halfEdgePool.newElement(edge, &cell->site, nullptr));
+diff --git a/include/Voronoi/src/MemoryPool/C-11/MemoryPool.tcc b/include/Voronoi/src/MemoryPool/C-11/MemoryPool.tcc
+index 562d958..4f7f99d 100644
+--- a/include/Voronoi/src/MemoryPool/C-11/MemoryPool.tcc
++++ b/include/Voronoi/src/MemoryPool/C-11/MemoryPool.tcc
+@@ -64,7 +64,7 @@ noexcept
+   memoryPool.currentBlock_ = nullptr;
+   currentSlot_ = memoryPool.currentSlot_;
+   lastSlot_ = memoryPool.lastSlot_;
+-  freeSlots_ = memoryPool.freeSlots;
++  freeSlots_ = memoryPool.freeSlots_;
+ }
+ 
+ 
+@@ -87,7 +87,7 @@ noexcept
+     std::swap(currentBlock_, memoryPool.currentBlock_);
+     currentSlot_ = memoryPool.currentSlot_;
+     lastSlot_ = memoryPool.lastSlot_;
+-    freeSlots_ = memoryPool.freeSlots;
++    freeSlots_ = memoryPool.freeSlots_;
+   }
+   return *this;
+ }
+diff --git a/include/Voronoi/src/VoronoiDiagramGenerator.cpp b/include/Voronoi/src/VoronoiDiagramGenerator.cpp
+index fdc5f2f..e385bd6 100644
+--- a/include/Voronoi/src/VoronoiDiagramGenerator.cpp
++++ b/include/Voronoi/src/VoronoiDiagramGenerator.cpp
+@@ -1,5 +1,5 @@
+ #include "../include/VoronoiDiagramGenerator.h"
+-#include "Vector2.hpp"
++#include <SFML/System/Vector2.hpp>
+ #include "Epsilon.h"
+ #include <algorithm>
+ #include <iostream>
+diff --git a/include/mapgen/utils.hpp b/include/mapgen/utils.hpp
+index 1428294..f267ce4 100644
+--- a/include/mapgen/utils.hpp
++++ b/include/mapgen/utils.hpp
+@@ -3,8 +3,8 @@
+ #include <functional>
+ #include "mapgen/City.hpp"
+ 
+-#include <experimental/filesystem>
+-namespace fs = std::experimental::filesystem;
++#include <filesystem>
++namespace fs = std::filesystem;
+ 
+ typedef sf::Vector2<double>* Point;
+ namespace mg {
+diff --git a/src/MapGenerator.cpp b/src/MapGenerator.cpp
+index 080f202..1ec65c3 100644
+--- a/src/MapGenerator.cpp
++++ b/src/MapGenerator.cpp
+@@ -75,7 +75,7 @@ void MapGenerator::makeStates() {
+   map->status = "Making states...";
+   map->stateClusters.clear();
+ 
+-  _bbox = sf::Rect<double>(0, 0, _w, _h);
++  _bbox = sf::Rect<double>({0, 0}, {static_cast<double>(_w), static_cast<double>(_h)});
+   VoronoiDiagramGenerator vdg;
+   auto sites = new std::vector<sf::Vector2<double>>();
+   genRandomSites(*sites, _bbox, _w, _h, 2);
+@@ -1077,7 +1077,7 @@ bool damagedCell(Cell *c) {
+ 
+ void MapGenerator::makeDiagram() {
+   map->status = "Making nothing...";
+-  _bbox = sf::Rect<double>(0, 0, _w, _h);
++  _bbox = sf::Rect<double>({0, 0}, {static_cast<double>(_w), static_cast<double>(_h)});
+   _sites = new std::vector<sf::Vector2<double>>();
+   genRandomSites(*_sites, _bbox, _w, _h, _pointsCount);
+   _diagram.reset(_vdg.compute(*_sites, _bbox));

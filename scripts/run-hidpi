@@ -1,0 +1,67 @@
+#!/usr/bin/env sh
+set -eu
+
+if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+  printf '%s\n' "The HiDPI launcher needs a Wayland session." >&2
+  exit 1
+fi
+
+for dependency in Xwayland xauth; do
+  if ! command -v "$dependency" >/dev/null 2>&1; then
+    printf '%s\n' "Missing command: $dependency" >&2
+    exit 1
+  fi
+done
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+viewer="$project_dir/bin/mapgen"
+if [ ! -x "$viewer" ]; then
+  printf '%s\n' "Build MapGen before running the HiDPI launcher." >&2
+  exit 1
+fi
+
+umask 077
+scratch=$(mktemp -d)
+server_pid=
+cleanup() {
+  if [ -n "$server_pid" ]; then
+    kill "$server_pid" 2>/dev/null || true
+    wait "$server_pid" 2>/dev/null || true
+  fi
+  for file in authority display xwayland.log; do
+    if [ -f "$scratch/$file" ]; then
+      unlink "$scratch/$file"
+    fi
+  done
+  rmdir "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' HUP TERM
+
+authority="$scratch/authority"
+touch "$authority"
+cookie=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+xauth -f "$authority" add :0 MIT-MAGIC-COOKIE-1 "$cookie"
+
+Xwayland -hidpi -decorate -geometry 1100x800 -displayfd 3 -nolisten tcp -noreset \
+  -auth "$authority" 3>"$scratch/display" >"$scratch/xwayland.log" 2>&1 &
+server_pid=$!
+
+attempt=0
+while [ ! -s "$scratch/display" ]; do
+  if [ "$attempt" -ge 60 ] || ! kill -0 "$server_pid" 2>/dev/null; then
+    cat "$scratch/xwayland.log" >&2
+    printf '%s\n' "Could not start the private XWayland display." >&2
+    exit 1
+  fi
+  attempt=$((attempt + 1))
+  sleep 0.1
+done
+
+display=":$(cat "$scratch/display")"
+xauth -f "$authority" add "$display" MIT-MAGIC-COOKIE-1 "$cookie"
+unset cookie
+
+DISPLAY="$display" XAUTHORITY="$authority" MAPGEN_UI_SCALE="${MAPGEN_UI_SCALE:-2}" \
+  "$viewer" --fill-display

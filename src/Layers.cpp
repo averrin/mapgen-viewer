@@ -1,127 +1,114 @@
-#include <SFML/Graphics.hpp>
 #include "mapgen/Layers.hpp"
-#include "mapgen/utils.hpp"
 
-Layer::Layer(std::string n) : name(n) {
-  cache = new sf::RenderTexture();
-  cache->setSmooth(true);
-};
-void Layer::draw(sf::RenderTarget& target, sf::RenderStates states) const {
-  if (!enabled) {
-    return;
-  }
-	if (direct) {
-	  for (auto shape : shapes) {
-		target.draw(*shape);
-	  }
-	  return;
-  }
-    sf::Sprite sprite;
-    sprite.setTexture(cache->getTexture());
-    target.draw(sprite, states);
-};
+#include <algorithm>
+#include <utility>
 
-void Layer::update(sf::RenderWindow* window) {
-  mg::info("Draw to cache:", name);
-  cache->create(window->getSize().x, window->getSize().y, sf::ContextSettings(0, 0, 8));
-  cache->clear(sf::Color::Transparent);
-  for (auto shape : shapes) {
-    cache->draw(*shape);
-  }
-  if (shader != nullptr) {
-    mg::info("Draw shadered", std::string(""));
-    sf::RenderTexture temp;
-	temp.setSmooth(true);
-    temp.create(window->getSize().x, window->getSize().y, sf::ContextSettings(0, 0, 8));
-    temp.clear(sf::Color::Transparent);
-    sf::Sprite sprite;
-    cache->display();
-    sprite.setTexture(cache->getTexture());
-    temp.draw(sprite, shader);
-    temp.display();
-    sprite.setTexture(temp.getTexture());
-    cache->draw(sprite);
-  }
-
-  if (mask != nullptr) {
-    mg::info("Draw masked:", mask->name);
-    shader_mask->setUniform("mask", mask->cache->getTexture());
-    sf::RenderTexture temp;
-	temp.setSmooth(true);
-    temp.create(window->getSize().x, window->getSize().y, sf::ContextSettings(0, 0, 8));
-    temp.clear(sf::Color::Transparent);
-    temp.display();
-
-    //WHY this code fixes missing temp content?! SFML 2.5.0
-    sf::RenderTexture temp2;
-    temp2.create(window->getSize().x, window->getSize().y, sf::ContextSettings(0, 0, 8));
-    temp2.clear(sf::Color::Green);
-    temp2.display();
-    //
-
-    sf::Sprite sprite;
-    cache->display();
-    sprite.setTexture(cache->getTexture());
-    temp.draw(sprite, shader_mask);
-    temp.display();
-    sprite.setTexture(temp.getTexture());
-    cache->clear(sf::Color::Transparent);
-    cache->draw(sprite);
-  }
-  damaged = false;
-  cache->display();
+namespace {
+const sf::BlendMode premultiplied{sf::BlendMode::Factor::One,
+                                  sf::BlendMode::Factor::OneMinusSrcAlpha};
 }
 
-void Layer::clear() {
-  shapes.clear();
+Layer::Layer(std::string name) : name(std::move(name)) {}
+
+void Layer::clear() { batches.clear(); }
+
+void Layer::addMesh(std::vector<sf::Vertex> vertices, const sf::Texture* texture,
+                    sf::PrimitiveType primitive) {
+  if (vertices.empty()) return;
+
+  Batch batch;
+  batch.texture = texture;
+  batch.primitive = primitive;
+  if (sf::VertexBuffer::isAvailable()) {
+    auto buffer = std::make_unique<sf::VertexBuffer>(primitive, sf::VertexBuffer::Usage::Static);
+    if (buffer->create(vertices.size()) && buffer->update(vertices.data())) {
+      batch.buffer = std::move(buffer);
+    }
+  }
+  if (!batch.buffer) batch.vertices = std::move(vertices);
+  batches.push_back(std::move(batch));
 }
 
-void Layer::add(sf::Drawable* shape) {
-  shapes.push_back(shape);
-}
-
-LayersManager::LayersManager(sf::RenderWindow* w, sf::Shader* m) : window(w), shader_mask(m){};
-
-void LayersManager::draw(sf::RenderTarget& target, sf::RenderStates states) const {
-  for (auto l: layers) {
-    target.draw(*l, states);
+void Layer::drawGeometry(sf::RenderTarget& target) const {
+  for (const auto& batch : batches) {
+    sf::RenderStates states(batch.texture);
+    states.coordinateType = sf::CoordinateType::Normalized;
+    if (batch.buffer) {
+      target.draw(*batch.buffer, states);
+    } else {
+      target.draw(batch.vertices.data(), batch.vertices.size(), batch.primitive, states);
+    }
   }
 }
 
-Layer* LayersManager::addLayer(std::string name) {
-  auto l = new Layer(name);
-  layers.push_back(l);
-
-  return l;
+void LayersManager::clear() {
+  for (auto& layer : layers) layer->clear();
 }
 
-Layer* LayersManager::getLayer(std::string name) {
-  auto l = std::find_if(layers.begin(), layers.end(), [&](Layer* l) {
-      return l->name == name;
-    });
-  if (l == layers.end()) {
-    return addLayer(name);
+bool LayersManager::prepareEffects(sf::Vector2u size, const sf::View& view) {
+  const auto needsEffect = [](const auto& layer) {
+    return layer->enabled && !layer->batches.empty() && (layer->shader || layer->mask);
+  };
+  if (std::none_of(layers.begin(), layers.end(), needsEffect)) return true;
+
+  if (scratch.getSize() != size) {
+    sf::ContextSettings settings;
+    settings.antiAliasingLevel = std::min(4u, sf::RenderTexture::getMaximumAntiAliasingLevel());
+    if (!scratch.resize(size, settings) && !scratch.resize(size)) return false;
   }
-  return *l;
+  scratch.setView(view);
+
+  const Layer* preparedMask = nullptr;
+  for (const auto& layer : layers) {
+    if (!needsEffect(layer)) continue;
+
+    if (layer->mask && layer->mask != preparedMask) {
+      if (maskTexture.getSize() != size && !maskTexture.resize(size)) return false;
+      scratch.clear(sf::Color::Transparent);
+      layer->mask->drawGeometry(scratch);
+      scratch.display();
+      maskTexture.draw(sf::Sprite(scratch.getTexture()), sf::BlendNone);
+      maskTexture.display();
+      preparedMask = layer->mask;
+    }
+
+    auto& filtered = layer->filtered;
+    if (filtered.getSize() != size && !filtered.resize(size)) return false;
+    filtered.setSmooth(true);
+    scratch.clear(sf::Color::Transparent);
+    layer->drawGeometry(scratch);
+    scratch.display();
+
+    sf::RenderStates states(sf::BlendNone);
+    if (layer->mask) {
+      layer->maskShader->setUniform("mask", maskTexture.getTexture());
+      states.shader = layer->maskShader;
+    } else {
+      states.shader = layer->shader;
+    }
+    filtered.draw(sf::Sprite(scratch.getTexture()), states);
+    filtered.display();
+  }
+  return true;
 }
 
-void LayersManager::setLayerEnabled(std::string name, bool enabled) {
-  auto l = getLayer(name);
-  l->enabled = enabled;
+void LayersManager::draw(sf::RenderTarget& target, const sf::Transform* effectPosition) const {
+  for (const auto& layer : layers) {
+    if (!layer->enabled || layer->batches.empty()) continue;
+    if (effectPosition && (layer->shader || layer->mask) && layer->filtered.getSize().x > 0) {
+      sf::RenderStates states(*effectPosition);
+      states.blendMode = premultiplied;
+      target.draw(sf::Sprite(layer->filtered.getTexture()), states);
+    } else {
+      layer->drawGeometry(target);
+    }
+  }
 }
 
-void LayersManager::invalidateLayer(std::string name) {
-  auto l = getLayer(name);
-  l->update(window);
-}
-
-void LayersManager::setShader(std::string name, sf::Shader* shader) {
-  auto l = getLayer(name);
-  l->shader = shader;
-}
-
-void LayersManager::setMask(std::string name, Layer* mask) {
-  auto l = getLayer(name);
-  l->mask = mask;
-  l->shader_mask = shader_mask;
+Layer* LayersManager::getLayer(const std::string& name) {
+  const auto layer = std::find_if(layers.begin(), layers.end(), [&](const auto& item) {
+    return item->name == name;
+  });
+  if (layer != layers.end()) return layer->get();
+  return layers.emplace_back(std::make_unique<Layer>(name)).get();
 }

@@ -1,22 +1,86 @@
+#include "mapgen/Administration.hpp"
 #include "mapgen/MapGenerator.hpp"
 #include "mapgen/Region.hpp"
 #include "mapgen/InfoWindow.hpp"
 #include <SFML/Graphics/RenderWindow.hpp>
 #include <imgui.h>
-#include <functional>
+#include <cstdint>
 
 InfoWindow::InfoWindow(sf::RenderWindow *w) : window(w) {
   
 }
 
-void InfoWindow::draw(Region *currentRegion) {
-  ImGui::Begin("Region info");
-
-  PointList points = currentRegion->getPoints();
-  Cluster *cluster = currentRegion->cluster;
-  if (cluster == nullptr) {
+void InfoWindow::draw(Region* currentRegion, MapDetail level, const std::vector<Region*>& regions,
+                      const Province* province) {
+  if (!ImGui::Begin("Region info")) {
+    ImGui::End();
     return;
   }
+  if (!currentRegion) {
+    ImGui::TextUnformatted("Hover over the map to inspect it.");
+    ImGui::End();
+    return;
+  }
+
+  const auto* city = level == MapDetail::World ? nullptr : currentRegion->urbanCity;
+  const auto* location = currentRegion->location;
+  if (city) {
+    ImGui::TextUnformatted(city->name.c_str());
+    ImGui::Text("%s · %d residents", city->typeName.c_str(), city->population);
+    ImGui::Text("Urban cells: %zu", city->builtUp.size());
+    if (level == MapDetail::Regional) {
+      if (province) ImGui::Text("Province: %s", province->name.c_str());
+      ImGui::End();
+      return;
+    }
+  } else if (level != MapDetail::World && location &&
+             (location->type == FARMSTEAD || location->type == INN)) {
+    ImGui::TextUnformatted(location->name.c_str());
+    ImGui::TextUnformatted(location->typeName.c_str());
+  }
+
+  Cluster* cluster = currentRegion->cluster;
+  if (level != MapDetail::Local) {
+    const auto* area = level == MapDetail::World ? currentRegion->megaCluster : cluster;
+    const auto* state = currentRegion->state;
+    ImGui::TextUnformatted(level == MapDetail::World && state ? "State" :
+                           level == MapDetail::World ? "Land or sea area" :
+                           province ? "Province" : "Terrain cluster");
+    const auto& name = level == MapDetail::World && state ? state->name :
+        province ? province->name : area && !area->name.empty() ? area->name : currentRegion->biom.name;
+    ImGui::TextUnformatted(name.c_str());
+    if (province) ImGui::Text("Country: %s", province->state->name.c_str());
+    ImGui::Separator();
+
+    std::size_t settlements = 0;
+    std::int64_t population = 0;
+    double temperature = 0.;
+    double humidity = 0.;
+    for (const auto* region : regions) {
+      temperature += region->temperature;
+      humidity += region->humidity;
+      if (region->city) {
+        ++settlements;
+        population += region->city->population;
+      }
+    }
+    ImGui::Text("Cells: %zu", regions.size());
+    ImGui::Text("Settlements: %zu", settlements);
+    ImGui::Text("Population: %lld", static_cast<long long>(population));
+    if (level == MapDetail::Regional && !regions.empty()) {
+      ImGui::Text("Mean humidity: %.2f", humidity / regions.size());
+      ImGui::Text("Mean temperature: %.2f", temperature / regions.size());
+    }
+    ImGui::End();
+    return;
+  }
+
+  if (!cluster || !currentRegion->megaCluster) {
+    ImGui::End();
+    return;
+  }
+  ImGui::Text("Cell: %s", currentRegion->biom.name.c_str());
+  if (province) ImGui::Text("Province: %s", province->name.c_str());
 
   if (ImGui::TreeNode("Region")) {
     ImGui::Text("Is Land: %s", currentRegion->megaCluster->isLand ? "true" : "false");
@@ -44,27 +108,23 @@ void InfoWindow::draw(Region *currentRegion) {
                 currentRegion->site->y,
                 currentRegion->getHeight(currentRegion->site));
 
-    ImGui::Columns(3, "cells");
-    ImGui::Separator();
-    ImGui::Text("x");
-    ImGui::NextColumn();
-    ImGui::Text("y");
-    ImGui::NextColumn();
-    ImGui::Text("z");
-    ImGui::NextColumn();
-    ImGui::Separator();
+    if (ImGui::BeginTable("Region points", 3, ImGuiTableFlags_RowBg)) {
+      ImGui::TableSetupColumn("X");
+      ImGui::TableSetupColumn("Y");
+      ImGui::TableSetupColumn("Height");
+      ImGui::TableHeadersRow();
 
-    for (int pi = 0; pi < int(points.size()); pi++) {
-      Point p = points[pi];
-      ImGui::Text("%f", p->x);
-      ImGui::NextColumn();
-      ImGui::Text("%f", p->y);
-      ImGui::NextColumn();
-      ImGui::Text("%f", currentRegion->getHeight(p));
-      ImGui::NextColumn();
+      for (auto point : currentRegion->getPoints()) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::Text("%.2f", point->x);
+        ImGui::TableNextColumn();
+        ImGui::Text("%.2f", point->y);
+        ImGui::TableNextColumn();
+        ImGui::Text("%.2f", currentRegion->getHeight(point));
+      }
+      ImGui::EndTable();
     }
-
-    ImGui::Columns(1);
     ImGui::TreePop();
   }
 
@@ -72,11 +132,9 @@ void InfoWindow::draw(Region *currentRegion) {
     ImGui::Text("Traffic: %d", currentRegion->traffic);
     ImGui::Text("Minerals: %f", currentRegion->minerals);
     ImGui::Text("Goodness: %f", currentRegion->nice);
+    if (currentRegion->fishery > 0.f) ImGui::Text("Fishing: %.0f%%", currentRegion->fishery * 100.f);
 
-    if (currentRegion->city != nullptr) {
-      ImGui::Text("Population: %d", currentRegion->city->population);
-      ImGui::Text("Wealth: %f", currentRegion->city->wealth);
-    }
+    if (city) ImGui::Text("City wealth: %.2f", city->wealth);
     if (currentRegion->state != nullptr) {
       ImGui::Text("State: %s", currentRegion->state->name.c_str());
       ImGui::Text("State border: %s", currentRegion->stateBorder ? "true" : "false");

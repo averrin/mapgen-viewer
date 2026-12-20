@@ -1,6 +1,8 @@
 #include "mapgen/SimulationWindow.hpp"
 #include <imgui.h>
 
+#include <cfloat>
+
 SimulationWindow::SimulationWindow(sf::RenderWindow *w, MapGenerator *m)
     : window(w), mapgen(m) {}
 
@@ -23,124 +25,54 @@ void SimulationWindow::draw() {
               std::count_if(mapgen->map->cities.begin(),
                             mapgen->map->cities.end(),
                             [](City *c) { return c->type == FORT; }));
+  const auto locationsOfType = [&](LocationType type) {
+    const auto& locations = mapgen->map->roadsideLocations;
+    return std::count_if(locations.begin(), locations.end(),
+                         [type](const auto& location) { return location->type == type; });
+  };
+  ImGui::Text("Fishing villages: %zu", std::count_if(mapgen->map->cities.begin(),
+      mapgen->map->cities.end(), [](const City* city) { return city->type == FISHERY; }));
+  ImGui::Text("Farmsteads: %zu", locationsOfType(FARMSTEAD));
+  ImGui::Text("Roadside inns: %zu", locationsOfType(INN));
   ImGui::Text("\n");
 
   if (ImGui::TreeNode("Economy variables")) {
-    ImGui::Columns(2, "vars");
-
-    ImGui::Text("POPULATION_GROWS");
-    ImGui::NextColumn();
-    ImGui::DragFloat("##POPULATION_GROWS",
-                     &mapgen->simulator->vars->POPULATION_GROWS, 0.01, 0.01,
-                     0.5);
-    ImGui::NextColumn();
-
-    ImGui::Text("POPULATION_GROWS_WEALTH_MODIFIER");
-    ImGui::NextColumn();
-    ImGui::DragFloat("##POPULATION_GROWS_WEALTH_MODIFIER",
-                     &mapgen->simulator->vars->POPULATION_GROWS_WEALTH_MODIFIER,
-                     0.01, 0.01, 1.f);
-    ImGui::NextColumn();
-
-    ImGui::Text("PACKAGES_PER_NICE");
-    ImGui::NextColumn();
-    ImGui::DragFloat("##PACKAGES_PER_NICE",
-                     &mapgen->simulator->vars->PACKAGES_PER_NICE, 1.f, 1.f,
-                     1000.f);
-    ImGui::NextColumn();
-
-    ImGui::Text("PACKAGES_AGRO_POPULATION_MODIFIER");
-    ImGui::NextColumn();
-    ImGui::DragFloat(
-        "##PACKAGES_AGRO_POPULATION_MODIFIER",
-        &mapgen->simulator->vars->PACKAGES_AGRO_POPULATION_MODIFIER, 0.01, 0.01,
-        1.f);
-    ImGui::NextColumn();
-
-    ImGui::Text("PACKAGES_PER_MINERALS");
-    ImGui::NextColumn();
-    ImGui::DragFloat("##PACKAGES_PER_MINERALS",
-                     &mapgen->simulator->vars->PACKAGES_PER_MINERALS, 1.f, 1.f,
-                     1000.f);
-    ImGui::NextColumn();
-
-    ImGui::Text("PACKAGES_MINERALS_POPULATION_MODIFIER");
-    ImGui::NextColumn();
-    ImGui::DragFloat(
-        "##PACKAGES_MINERALS_POPULATION_MODIFIER",
-        &mapgen->simulator->vars->PACKAGES_MINERALS_POPULATION_MODIFIER, 0.01,
-        0.01, 1.f);
-    ImGui::NextColumn();
-
-    ImGui::Text("CONSUME_AGRO_POPULATION_MODIFIER");
-    ImGui::NextColumn();
-    ImGui::DragFloat("##CONSUME_AGRO_POPULATION_MODIFIER",
-                     &mapgen->simulator->vars->CONSUME_AGRO_POPULATION_MODIFIER,
-                     0.01, 0.01, 1.f);
-    ImGui::NextColumn();
-
-    ImGui::Text("CONSUME_MINERALS_POPULATION_MODIFIER");
-    ImGui::NextColumn();
-    ImGui::DragFloat(
-        "##CONSUME_MINERALS_POPULATION_MODIFIER",
-        &mapgen->simulator->vars->CONSUME_MINERALS_POPULATION_MODIFIER, 0.01,
-        0.01, 1.f);
-    ImGui::NextColumn();
-
-    ImGui::Text("CONSUME_AGRO_WEALTH_MODIFIER");
-    ImGui::NextColumn();
-    ImGui::DragFloat("##CONSUME_AGRO_WEALTH_MODIFIER",
-                     &mapgen->simulator->vars->CONSUME_AGRO_WEALTH_MODIFIER,
-                     0.01, 0.01, 1.f);
-    ImGui::NextColumn();
-
-    ImGui::Text("CONSUME_MINERALS_WEALTH_MODIFIER");
-    ImGui::NextColumn();
-    ImGui::DragFloat("##CONSUME_MINERALS_WEALTH_MODIFIER",
-                     &mapgen->simulator->vars->CONSUME_MINERALS_WEALTH_MODIFIER,
-                     0.01, 0.01, 1.f);
-    ImGui::NextColumn();
-
-    ImGui::Text("CANT_BUY_AGRO");
-    ImGui::NextColumn();
-    ImGui::DragFloat("##CANT_BUY_AGRO", &mapgen->simulator->vars->CANT_BUY_AGRO,
-                     0.01, 0.01, 1.f);
-    ImGui::NextColumn();
-
-    ImGui::Text("CANT_BUY_MINERALS");
-    ImGui::NextColumn();
-    ImGui::DragFloat("##CANT_BUY_MINERALS",
-                     &mapgen->simulator->vars->CANT_BUY_MINERALS, 0.01, 0.01,
-                     1.f);
-    ImGui::NextColumn();
-
-    ImGui::Text("MINERALS_POPULATION_PRODUCE");
-    ImGui::NextColumn();
-    ImGui::DragFloat("##MINERALS_POPULATION_PRODUCE",
-                     &mapgen->simulator->vars->MINERALS_POPULATION_PRODUCE,
-                     0.01, 0.01, 1.f);
-    ImGui::NextColumn();
-
-    ImGui::Text("AGRO_POPULATION_PRODUCE");
-    ImGui::NextColumn();
-    ImGui::DragFloat("##AGRO_POPULATION_PRODUCE",
-                     &mapgen->simulator->vars->AGRO_POPULATION_PRODUCE, 0.01,
-                     0.01, 1.f);
-    ImGui::NextColumn();
-
-    ImGui::Text("PORT_FEE");
-    ImGui::NextColumn();
-    ImGui::DragFloat("##PORT_FEE", &mapgen->simulator->vars->PORT_FEE, 0.01,
-                     0.01, 1.f);
-    ImGui::NextColumn();
-
-    ImGui::Text("PRICE_CORRECTION");
-    ImGui::NextColumn();
-    ImGui::DragFloat("##PRICE_CORRECTION", &mapgen->simulator->vars->PRICE_CORRECTION, 0.01,
-                     0.01, 1.f);
-    ImGui::NextColumn();
-
-    ImGui::Columns(1);
+    if (ImGui::BeginTable("Economy values", 2, ImGuiTableFlags_RowBg)) {
+      ImGui::TableSetupColumn("Variable", ImGuiTableColumnFlags_WidthStretch, 2.f);
+      ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 1.f);
+      ImGui::TableHeadersRow();
+      const auto drawVariable = [](const char* label, float& value, float step,
+                                   float low, float high) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::PushTextWrapPos();
+        ImGui::TextUnformatted(label);
+        ImGui::PopTextWrapPos();
+        ImGui::TableNextColumn();
+        ImGui::PushID(label);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        ImGui::DragFloat("##value", &value, step, low, high);
+        ImGui::PopID();
+      };
+      auto& vars = *mapgen->simulator->vars;
+      drawVariable("POPULATION_GROWS", vars.POPULATION_GROWS, 0.01f, 0.01f, 0.5f);
+      drawVariable("POPULATION_GROWS_WEALTH_MODIFIER", vars.POPULATION_GROWS_WEALTH_MODIFIER, 0.01f, 0.01f, 1.f);
+      drawVariable("PACKAGES_PER_NICE", vars.PACKAGES_PER_NICE, 1.f, 1.f, 1000.f);
+      drawVariable("PACKAGES_AGRO_POPULATION_MODIFIER", vars.PACKAGES_AGRO_POPULATION_MODIFIER, 0.01f, 0.01f, 1.f);
+      drawVariable("PACKAGES_PER_MINERALS", vars.PACKAGES_PER_MINERALS, 1.f, 1.f, 1000.f);
+      drawVariable("PACKAGES_MINERALS_POPULATION_MODIFIER", vars.PACKAGES_MINERALS_POPULATION_MODIFIER, 0.01f, 0.01f, 1.f);
+      drawVariable("CONSUME_AGRO_POPULATION_MODIFIER", vars.CONSUME_AGRO_POPULATION_MODIFIER, 0.01f, 0.01f, 1.f);
+      drawVariable("CONSUME_MINERALS_POPULATION_MODIFIER", vars.CONSUME_MINERALS_POPULATION_MODIFIER, 0.01f, 0.01f, 1.f);
+      drawVariable("CONSUME_AGRO_WEALTH_MODIFIER", vars.CONSUME_AGRO_WEALTH_MODIFIER, 0.01f, 0.01f, 1.f);
+      drawVariable("CONSUME_MINERALS_WEALTH_MODIFIER", vars.CONSUME_MINERALS_WEALTH_MODIFIER, 0.01f, 0.01f, 1.f);
+      drawVariable("CANT_BUY_AGRO", vars.CANT_BUY_AGRO, 0.01f, 0.01f, 1.f);
+      drawVariable("CANT_BUY_MINERALS", vars.CANT_BUY_MINERALS, 0.01f, 0.01f, 1.f);
+      drawVariable("MINERALS_POPULATION_PRODUCE", vars.MINERALS_POPULATION_PRODUCE, 0.01f, 0.01f, 1.f);
+      drawVariable("AGRO_POPULATION_PRODUCE", vars.AGRO_POPULATION_PRODUCE, 0.01f, 0.01f, 1.f);
+      drawVariable("PORT_FEE", vars.PORT_FEE, 0.01f, 0.01f, 1.f);
+      drawVariable("PRICE_CORRECTION", vars.PRICE_CORRECTION, 0.01f, 0.01f, 1.f);
+      ImGui::EndTable();
+    }
     ImGui::TreePop();
   }
   ImGui::Text("\n");
@@ -149,7 +81,25 @@ void SimulationWindow::draw() {
     ImGui::Text("Last simulation report");
     auto report = mapgen->simulator->report;
     auto pop = &report->population;
-    if (pop->size() > 0) {
+    if (!pop->empty() && !mapgen->map->cities.empty()) {
+      unsigned countriesWithLargeCity = 0;
+      ImGui::TextUnformatted("Largest city by country");
+      for (const auto* state : mapgen->map->states) {
+        const City* largest = nullptr;
+        for (const auto* city : mapgen->map->cities) {
+          if (city->region->state == state && (!largest || city->population > largest->population)) {
+            largest = city;
+          }
+        }
+        if (largest) {
+          ImGui::TextWrapped("%s: %s (%d)", state->name.c_str(), largest->name.c_str(),
+                             largest->population);
+          if (largest->population >= 20000) ++countriesWithLargeCity;
+        }
+      }
+      ImGui::TextWrapped("Cities with 20,000+ residents in %u of %zu countries",
+                         countriesWithLargeCity, mapgen->map->states.size());
+
       char t[1000];
       sprintf(t, "Total: %f\nAvg: %f\nMax: %d\nMin: %d", pop->back(),
               pop->back() / mapgen->map->cities.size(), report->maxPopulation,
@@ -164,7 +114,7 @@ void SimulationWindow::draw() {
     }
 
     auto w = &mapgen->simulator->report->wealth;
-    if (pop->size() > 0) {
+    if (!w->empty() && !mapgen->map->cities.empty()) {
       char tw[1000];
       sprintf(tw, "Total: %f\nAvg: %f\nMax: %f\nMin: %f", w->back(), w->back() / mapgen->map->cities.size(), report->maxWealth, report->minWealth);
       ImGui::PlotLines(tw,

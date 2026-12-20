@@ -1,0 +1,435 @@
+diff --git i/include/mapgen/MapGenerator.hpp w/include/mapgen/MapGenerator.hpp
+index b54ccef..010e52d 100644
+--- i/include/mapgen/MapGenerator.hpp
++++ w/include/mapgen/MapGenerator.hpp
+@@ -26,7 +26,7 @@ public:
+   MapGenerator(int w, int h);
+ 
+   void build();
+-  void update();
++  void update(const MapProgressSink& progress = {});
+   void forceUpdate();
+   void relax();
+   void setSeed(int seed);
+@@ -43,7 +43,7 @@ public:
+   void seed();
+   std::vector<Region *> getRegions();
+   void setMapTemplate(const char *t);
+-  void startSimulation();
++  void startSimulation(const MapProgressSink& progress = {});
+ 
+   bool simpleRivers;
+   bool ready;
+diff --git i/include/mapgen/Road.hpp w/include/mapgen/Road.hpp
+index 4f3c6dd..41854ce 100644
+--- i/include/mapgen/Road.hpp
++++ w/include/mapgen/Road.hpp
+@@ -7,7 +7,8 @@
+ class Road {
+ public:
+   Road();
+-  Road(micropather::MPVector<void *>* path, float c);
++  Road(micropather::MPVector<void *>* path, float c, bool countTraffic = true);
++  void recordTraffic() const;
+   std::vector<Region *> regions;
+   float cost;
+   bool seaPath = false;
+diff --git i/include/mapgen/Simulator.hpp w/include/mapgen/Simulator.hpp
+index 35a47ba..2f018ea 100644
+--- i/include/mapgen/Simulator.hpp
++++ w/include/mapgen/Simulator.hpp
+@@ -3,12 +3,13 @@
+ #include "mapgen/Map.hpp"
+ #include "mapgen/Economy.hpp"
+ #include "mapgen/Report.hpp"
++#include "mapgen/Progress.hpp"
+ #include <random>
+ 
+ class Simulator{
+ public:
+   Simulator(Map* m, int s);
+-  void simulate();
++  void simulate(const MapProgressSink& progress = {});
+   void resetAll();
+ 
+   int years = 50;
+@@ -17,7 +18,7 @@ public:
+   Report* report;
+ 
+ private:
+-  void makeRoads();
++  void makeRoads(const MapProgressSink& progress);
+   void makeCaves();
+   void upgradeCities();
+   void removeBadPorts();
+@@ -27,7 +28,7 @@ private:
+   void fixRoads();
+   void removeCities();
+ 
+-  void simulateEconomy();
++  void simulateEconomy(const MapProgressSink& progress);
+   void economyTick(int y);
+   void populationTick(int y);
+   void disasterTick(int y);
+diff --git i/src/MapGenerator.cpp w/src/MapGenerator.cpp
+index 1ec65c3..d8547fc 100644
+--- i/src/MapGenerator.cpp
++++ w/src/MapGenerator.cpp
+@@ -308,7 +308,7 @@ void MapGenerator::setFrequency(float f) { _freq = f; }
+ void MapGenerator::setPointCount(int c) { _pointsCount = c; }
+ 
+ //TODO: add "light" for applying new weather
+-void MapGenerator::update() {
++void MapGenerator::update(const MapProgressSink& progress) {
+   ready = false;
+   if (map != nullptr) {
+     delete map;
+@@ -318,38 +318,49 @@ void MapGenerator::update() {
+   map = new Map();
+   simulator = new Simulator(map, _seed);
+   weather = std::make_unique<WeatherManager>();
+-  makeHeights();
+-  makeDiagram();
+ 
+-  makeRegions();
+-  makeMegaClusters();
++  constexpr std::size_t phaseCount = 9;
++  std::size_t completed = 0;
++  auto phase = [&](const char* title, auto task) {
++    if (progress) progress({title, completed, phaseCount});
++    task();
++    ++completed;
++  };
+ 
+-  makeRivers();
+-  if (simpleRivers) {
+-    simplifyRivers();
+-  }
+-  weather->genWind();
+-  map->status = "Making world moist...";
+-  weather->calcHumidity(map->regions);
+-  map->status = "Making world cool...";
+-  weather->calcTemp(map->regions);
+-
+-  makeMinerals();
+-  makeBorders();
+-
+-  makeFinalRegions();
+-  makeClusters();
+-
+-  makeCities();
+-  makeStates();
++  phase("Building elevation", [&] { makeHeights(); });
++  phase("Dividing the map into cells", [&] {
++    makeDiagram();
++    makeRegions();
++  });
++  phase("Finding land and sea", [&] { makeMegaClusters(); });
++  phase("Tracing rivers", [&] {
++    makeRivers();
++    if (simpleRivers) simplifyRivers();
++  });
++  phase("Calculating temperature and humidity", [&] {
++    weather->genWind();
++    weather->calcHumidity(map->regions);
++    weather->calcTemp(map->regions);
++  });
++  phase("Finding minerals and coastlines", [&] {
++    makeMinerals();
++    makeBorders();
++  });
++  phase("Grouping terrain", [&] {
++    makeFinalRegions();
++    makeClusters();
++  });
++  phase("Founding cities", [&] { makeCities(); });
++  phase("Assigning states", [&] { makeStates(); });
+ 
+   ready = true;
++  if (progress) progress({"Map ready", completed, phaseCount});
+ }
+ 
+-void MapGenerator::startSimulation() {
++void MapGenerator::startSimulation(const MapProgressSink& progress) {
+   map->status = "";
+   ready = false;
+-  simulator->simulate();
++  simulator->simulate(progress);
+   ready = true;
+ }
+ 
+diff --git i/src/Road.cpp w/src/Road.cpp
+index dbd859e..239d1c4 100644
+--- i/src/Road.cpp
++++ w/src/Road.cpp
+@@ -4,13 +4,19 @@
+ 
+ Road::Road() {};
+ 
+-Road::Road(micropather::MPVector<void *>* path, float c) : cost(c){
++Road::Road(micropather::MPVector<void *>* path, float c, bool countTraffic) : cost(c) {
+   unsigned size = path->size();
+   for (int k = 0; k < size; ++k) {
+     auto ptr = (*path)[k];
+     Region *r = (Region *)ptr;
+     regions.push_back(r);
+-    r->hasRoad = true;
+-    r->traffic += 1;
+   }
+-};
++  if (countTraffic) recordTraffic();
++}
++
++void Road::recordTraffic() const {
++  for (auto* region : regions) {
++    region->hasRoad = true;
++    ++region->traffic;
++  }
++}
+diff --git i/src/Simulator.cpp w/src/Simulator.cpp
+index 345e868..b4d89d2 100644
+--- i/src/Simulator.cpp
++++ w/src/Simulator.cpp
+@@ -6,7 +6,10 @@
+ #include "mapgen/Report.hpp"
+ #include "mapgen/names.hpp"
+ #include "mapgen/utils.hpp"
++#include <atomic>
+ #include <cstring>
++#include <future>
++#include <memory>
+ #include <functional>
+ #include <mutex>
+ #include <thread>
+@@ -32,25 +35,31 @@ Simulator::Simulator(Map *m, int s) : map(m), _seed(s) {
+   report = nullptr;
+ }
+ 
+-void Simulator::simulate() {
++namespace {
++constexpr std::size_t simulationPhases = 6;
++}
++
++void Simulator::simulate(const MapProgressSink& progress) {
+   report = new Report();
+-  // TODO: reset all simulation results (caves, cities, etc)
++  if (progress) progress({"Resetting results", 0, simulationPhases});
+   resetAll();
+ 
+-  makeRoads();
++  makeRoads(progress);
++  if (progress) progress({"Placing landmarks", 2, simulationPhases});
+   makeCaves();
+-
+   removeBadPorts();
+   makeLighthouses();
+   makeLocationRoads();
+   makeForts();
+ 
++  if (progress) progress({"Connecting settlements", 3, simulationPhases});
+   fixRoads();
+   removeCities();
+ 
+-  simulateEconomy();
+-
++  simulateEconomy(progress);
++  if (progress) progress({"Upgrading cities", 5, simulationPhases});
+   upgradeCities();
++  if (progress) progress({"Simulation ready", simulationPhases, simulationPhases});
+ }
+ 
+ void Simulator::removeCities() {
+@@ -68,17 +77,19 @@ void Simulator::resetAll() {
+   for (auto r : map->regions) {
+     if (r->city == nullptr && r->location != nullptr) {
+       map->locations.erase(std::remove(map->locations.begin(),
+-                                       map->locations.end(), r->location));
++                                       map->locations.end(), r->location),
++                           map->locations.end());
+       r->location = nullptr;
+       r->city = nullptr;
+     }
+ 
+     if (r->city != nullptr && r->city->type == FORT) {
+       map->cities.erase(
+-          std::remove(map->cities.begin(), map->cities.end(), r->city));
++          std::remove(map->cities.begin(), map->cities.end(), r->city), map->cities.end());
+       r->megaCluster->cities.erase(std::remove(r->megaCluster->cities.begin(),
+                                                r->megaCluster->cities.end(),
+-                                               r->city));
++                                               r->city),
++                                  r->megaCluster->cities.end());
+       r->location = nullptr;
+       r->city = nullptr;
+     }
+@@ -108,18 +119,18 @@ void Simulator::fixRoads() {
+                                r->regions.front()->location == nullptr);
+                      });
+ 
+-  for (auto c : map->cities) {
+-    if (c->roads.size() == 0) {
++  for (auto it = map->cities.begin(); it != map->cities.end();) {
++    auto* c = *it;
++    if (c->roads.empty()) {
+       c->region->city = nullptr;
+       c->region->location = nullptr;
+ 
+-      auto cc = c->region->megaCluster->cities;
++      auto& cc = c->region->megaCluster->cities;
+       cc.erase(std::remove(cc.begin(), cc.end(), c), cc.end());
+ 
+-      auto cl = map->locations;
++      auto& cl = map->locations;
+       cl.erase(std::remove(cl.begin(), cl.end(), c), cl.end());
+-      // error: V789 Iterators for the 'map->cities' container, used in the range-based for loop, become invalid upon the call of the 'erase' function.
+-      map->cities.erase(std::remove(map->cities.begin(), map->cities.end(), c), map->cities.end());
++      it = map->cities.erase(it);
+       continue;
+     }
+     c->roads.erase(
+@@ -131,6 +142,7 @@ void Simulator::fixRoads() {
+                                  r->regions.front()->location == nullptr);
+                        }),
+         c->roads.end());
++    ++it;
+   }
+ 
+   for (auto r : map->roads) {
+@@ -149,16 +161,16 @@ void Simulator::fixRoads() {
+ 
+ }
+ 
+-void Simulator::simulateEconomy() {
+-  int y = 1;
+-  while (y <= years) {
+-    char op[100];
+-    sprintf(op, "Simulate economy [%d/%d]", y * 10, years * 10);
+-    map->status = op;
+-    economyTick(y);
+-    populationTick(y);
+-    disasterTick(y);
+-    y++;
++void Simulator::simulateEconomy(const MapProgressSink& progress) {
++  const auto ticks = static_cast<std::size_t>(std::max(years, 0));
++  if (progress) progress({"Simulating economy", 4, simulationPhases, 0, ticks});
++  for (int year = 1; year <= years; ++year) {
++    economyTick(year);
++    populationTick(year);
++    disasterTick(year);
++    if (progress) {
++      progress({"Simulating economy", 4, simulationPhases, static_cast<std::size_t>(year), ticks});
++    }
+   }
+ }
+ 
+@@ -240,51 +252,60 @@ Road *makeRoad(Map *map, City *c, City *oc) {
+     mg::warn("No road to", *oc);
+     return nullptr;
+   }
+-  Road *road = new Road(&path, totalCost);
++  Road *road = new Road(&path, totalCost, false);
+   return road;
+ }
+ 
+-void Simulator::makeRoads() {
++void Simulator::makeRoads(const MapProgressSink& progress) {
+   map->roads.clear();
++  for (auto* region : map->regions) {
++    region->traffic = 0;
++    region->hasRoad = false;
++  }
+   map->status = "Making roads...";
+-  char op[100];
+ 
+-  const int tc = (map->cities.size() * map->cities.size() - map->cities.size()) / 2;
+-  int k = 0;
+-  int n = 1;
+-#ifdef _WIN32
+-  std::thread threads[10000];
+-#else
+-  std::thread threads[tc];
+-#endif
+-  std::mutex g_lock;
+-  for (auto c : map->cities) {
+-    for (auto oc :
+-         std::vector<City *>(map->cities.begin() + n, map->cities.end())) {
+-      sprintf(op, "Making roads [%d/%d]", k, tc);
+-      if (c == oc) {
+-        continue;
+-      }
+-      map->status = op;
+-      threads[k] = std::thread([&](City* c, City* oc) {
+-        auto road = makeRoad(map, c, oc);
+-        if (road == nullptr) {
+-          return;
+-        }
+-        g_lock.lock();
+-        map->roads.push_back(road);
+-        g_lock.unlock();
+-        }, c, oc);
+-      k++;
+-    };
+-    n++;
+-  };
+-  for (int i = 0; i < tc; ++i) {
+-    sprintf(op, "Finalize roads [%d/%d]", i, tc);
+-    map->status = op;
+-    threads[i].join();
++  std::vector<std::pair<City*, City*>> pairs;
++  const auto& cities = map->cities;
++  for (std::size_t i = 0; i < cities.size(); ++i) {
++    for (std::size_t j = i + 1; j < cities.size(); ++j) {
++      if (cities[i] != cities[j]) pairs.emplace_back(cities[i], cities[j]);
++    }
+   }
+ 
++  if (progress) progress({"Finding routes", 1, simulationPhases, 0, pairs.size()});
++  std::vector<std::unique_ptr<Road>> routes(pairs.size());
++  std::atomic<std::size_t> next{0};
++  std::size_t completed = 0;
++  std::mutex reportMutex;
++  std::vector<std::future<void>> workers;
++  const auto concurrency = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
++  const auto workerCount = std::min(pairs.size(), static_cast<std::size_t>(concurrency));
++  for (std::size_t i = 0; i < workerCount; ++i) {
++    workers.push_back(std::async(std::launch::async, [&] {
++      for (;;) {
++        const auto index = next.fetch_add(1, std::memory_order_relaxed);
++        if (index >= pairs.size()) break;
++        const auto [from, to] = pairs[index];
++        routes[index].reset(makeRoad(map, from, to));
++        if (progress) {
++          std::scoped_lock lock(reportMutex);
++          ++completed;
++          if (completed % 16 == 0 || completed == pairs.size()) {
++            progress({"Finding routes", 1, simulationPhases, completed, pairs.size()});
++          }
++        }
++      }
++    }));
++  }
++  for (auto& worker : workers) worker.get();
++  for (auto& route : routes) {
++    if (route) {
++      route->recordTraffic();
++      map->roads.push_back(route.release());
++    }
++  }
++
++  if (progress) progress({"Linking routes", 1, simulationPhases, pairs.size(), pairs.size()});
+   map->roadMap.clear();
+   for (auto r : map->roads) {
+     auto c1 = r->regions.front()->city;
+@@ -381,10 +402,10 @@ void Simulator::removeBadPorts() {
+                    c->region->city = nullptr;
+                    c->region->location = nullptr;
+ 
+-                   auto cc = c->region->megaCluster->cities;
++                   auto& cc = c->region->megaCluster->cities;
+                    cc.erase(std::remove(cc.begin(), cc.end(), c), cc.end());
+ 
+-                   auto cl = map->locations;
++                   auto& cl = map->locations;
+                    cl.erase(std::remove(cl.begin(), cl.end(), c), cl.end());
+                    n++;
+                  }

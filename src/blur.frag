@@ -1,10 +1,10 @@
 uniform sampler2D texture;
-uniform float blur_radius;
+uniform vec2 blur_step;
 
 void main()
 {
-    vec2 offx = vec2(blur_radius, 0.0);
-    vec2 offy = vec2(0.0, blur_radius);
+    vec2 offx = vec2(blur_step.x, 0.0);
+    vec2 offy = vec2(0.0, blur_step.y);
 
     vec4 pixel = texture2D(texture, gl_TexCoord[0].xy)               * 4.0 +
                  texture2D(texture, gl_TexCoord[0].xy - offx)        * 2.0 +
