@@ -18,6 +18,7 @@
 #include "mapgen/Layers.hpp"
 #include "mapgen/LocalDetail.hpp"
 #include "mapgen/Shoreline.hpp"
+#include "mapgen/Settlements.hpp"
 #include "mapgen/Map.hpp"
 #include "mapgen/TownLayout.hpp"
 #include "mapgen/Walker.hpp"
@@ -260,6 +261,11 @@ struct LocalMap::Cache {
       if (roadAnchor != roadAnchors.end()) cell.center = roadAnchor->second;
       cell.cover = vegetationFor(region->biom);
       cell.moisture = region->humidity;
+      cell.elevation = region->getHeight(region->site);
+      cell.minerals = region->minerals;
+      const auto [pasture, game] = ruralResources(*region);
+      cell.pasture = pasture;
+      cell.game = game;
       if (shoreline) {
         cell.boundary = shoreline->boundary(cell.parent);
         cell.shoreBlend = shoreline->edges(cell.parent);

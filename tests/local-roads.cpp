@@ -4,6 +4,7 @@
 #include "mapgen/Map.hpp"
 #include "mapgen/SiteLayout.hpp"
 #include "mapgen/Shoreline.hpp"
+#include "mapgen/Settlements.hpp"
 #include "mapgen/TerrainMesh.hpp"
 #include "mapgen/Tributaries.hpp"
 #include "mapgen/Vegetation.hpp"
@@ -143,7 +144,7 @@ void testSites() {
   std::vector<LocalDetailMesh> sites;
   for (const auto site : {LocalSite::Civic, LocalSite::Market, LocalSite::Port, LocalSite::Fishing,
                           LocalSite::Fort, LocalSite::Mine, LocalSite::Farm, LocalSite::Inn,
-                          LocalSite::Lighthouse, LocalSite::Cave}) {
+                          LocalSite::Lighthouse, LocalSite::Cave, LocalSite::Pasture, LocalSite::HuntingCamp}) {
     LocalDetailMesh layout;
     require(appendSiteLayout(layout, cell, site, {}, river).has_value(), "Site failed to find a plot");
     require(!layout.buildings.empty(), "Site produced no structures");
@@ -205,10 +206,13 @@ void testFeatureAccess() {
   LocalDetailMesh mill;
   appendLocalDetail(mill, cell, bank, &water);
   require(std::any_of(mill.features.begin(), mill.features.end(), [&](const auto& feature) {
-            return feature.kind == LocalSite::Mill && !water.contains(feature.position);
+            return feature.kind == LocalSite::Mill && feature.position.y > 25.f && !water.contains(feature.position);
           }) && std::any_of(mill.buildings.begin(), mill.buildings.end(), [&](const auto& vertex) {
             return water.contains(vertex.position);
-          }), "A watermill did not keep its building dry and its wheel in the river");
+          }) && std::all_of(mill.buildings.begin(), mill.buildings.end(), [](const auto& vertex) {
+            return vertex.position.y < 30.f;
+          }) && !mill.streets.empty(),
+          "The watermill is separated from its wheel, reaches across the river, or lacks a bank approach");
 
   LocalDetailMesh windmill, woods;
   cell.cover = VegetationCover::Meadow;
@@ -222,6 +226,56 @@ void testFeatureAccess() {
   };
   require(hasWindmill(windmill) && !windmill.buildings.empty() && !hasWindmill(woods),
           "Windmills must have geometry and use open countryside");
+}
+
+void testRuralResources() {
+  Cluster land;
+  land.isLand = true;
+  Region region;
+  region.megaCluster = &land;
+  region.humidity = 0.6f;
+  region.biom = biom::GRASS;
+  const auto meadow = ruralResources(region);
+  region.biom = biom::FORREST;
+  const auto woodland = ruralResources(region);
+  region.biom = biom::LAKE;
+  const auto lake = ruralResources(region);
+  require(meadow.pasture > 0.55f && meadow.game == 0.f && woodland.game > 0.58f &&
+          woodland.pasture == 0.f && lake.pasture == 0.f && lake.game == 0.f,
+          "The rural economy assigned grazing or game to the wrong habitat");
+
+  LocalCellInput cell{{{0,0},{40,0},{40,40},{0,40}}, {20,20},
+                      {{{RoadPointKind::Crossing, 4, 5}, {40,20}, 8}}, 4, 7,
+                      LocalLandUse::Countryside, 0.25f};
+  const auto has = [](const LocalDetailMesh& mesh, LocalSite site) {
+    return std::any_of(mesh.features.begin(), mesh.features.end(), [site](const auto& feature) {
+      return feature.kind == site;
+    });
+  };
+  cell.elevation = 0.65f;
+  cell.minerals = 0.82f;
+  LocalDetailMesh mine, lowland;
+  appendLocalDetail(mine, cell);
+  cell.elevation = 0.2f;
+  appendLocalDetail(lowland, cell);
+  require(has(mine, LocalSite::Mine) && !mine.streets.empty() && !has(lowland, LocalSite::Mine),
+          "A mining plot ignored the deposit, high ground, or road access");
+
+  cell.seed = 8;
+  cell.pasture = meadow.pasture;
+  LocalDetailMesh pasture;
+  appendLocalDetail(pasture, cell);
+  require(has(pasture, LocalSite::Pasture) && !pasture.streets.empty(),
+          "Pasture did not appear in grazing country near a road");
+
+  cell.seed = 4;
+  cell.pasture = 0.f;
+  cell.game = woodland.game;
+  cell.roadCrossings.clear();
+  LocalDetailMesh camp;
+  appendLocalDetail(camp, cell);
+  require(has(camp, LocalSite::HuntingCamp) && camp.streets.empty(),
+          "A forest camp depended on a road or generated an isolated street");
 }
 
 void testSeaRoutesAtRiverMouth() {
@@ -900,6 +954,7 @@ int main(int argc, char** argv) {
     testCityScale();
     testSites();
     testFeatureAccess();
+    testRuralResources();
     testBridgeGeometry();
     testSharedBridges();
     testBridgeConstructionCost();

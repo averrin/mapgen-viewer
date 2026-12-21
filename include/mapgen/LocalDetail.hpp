@@ -9,7 +9,7 @@
 #include "mapgen/RiverGeometry.hpp"
 
 enum class LocalLandUse { Countryside, Town };
-enum class LocalSite { Civic, Port, Fishing, Market, Mine, Farm, Inn, Fort, Lighthouse, Cave, Mill, Bridge, Well, Windmill, Ford };
+enum class LocalSite { Civic, Port, Fishing, Market, Mine, Farm, Inn, Fort, Lighthouse, Cave, Mill, Bridge, Well, Windmill, Ford, Pasture, HuntingCamp };
 enum class VegetationCover { None, Sparse, Meadow, Woodland, Rainforest };
 
 struct LocalFeature {
@@ -44,6 +44,10 @@ struct LocalCellInput {
   std::vector<LocalSegment> shoreBlend;
   VegetationCover cover = VegetationCover::None;
   float moisture = 0.f;
+  float elevation = 0.f;
+  float minerals = 0.f;
+  float pasture = 0.f;
+  float game = 0.f;
 };
 
 struct LocalDetailMesh {

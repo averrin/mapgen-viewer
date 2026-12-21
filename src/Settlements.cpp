@@ -65,6 +65,20 @@ void routeDistances(std::vector<RoadCell>& roads, RoadQueue& queue) {
 }
 }
 
+RuralResources ruralResources(const Region& region) {
+  if (!dryLand(region)) return {};
+  const auto& biome = region.biom;
+  const auto moisture = std::clamp(region.humidity, 0.f, 1.f);
+  RuralResources resources;
+  if (biome == biom::MEADOW || biome == biom::GRASS || biome == biom::PRAIRIE) {
+    resources.pasture = std::clamp(0.35f + 0.45f * biome.feritlity + 0.20f * moisture, 0.f, 1.f);
+  }
+  if (biome == biom::FORREST || biome == biom::RAIN_FORREST) {
+    resources.game = 0.63f + 0.25f * moisture;
+  }
+  return resources;
+}
+
 void foundFishingVillages(Map& map, std::mt19937& random) {
   std::vector<Region*> candidates;
   for (auto* region : map.regions) {

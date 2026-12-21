@@ -150,10 +150,11 @@
 @@ -53,7 +54,8 @@
    for (const auto* region : map.regions) {
      if (!region->state || !region->megaCluster->isLand || region->biom == biom::LAKE) continue;
-     // Fertile countryside supports more urban residents. Pasture and fisheries contribute too.
+-    // Fertile countryside supports more urban residents. Pasture and fisheries contribute too.
 -    const double productivity = 0.18 + region->biom.feritlity * 0.72 + region->nice * 0.10;
++    const auto [pasture, game] = ruralResources(*region);
 +    const double productivity = 0.18 + region->biom.feritlity * 0.72 +
-+                                region->nice * 0.10 + region->fishery * 0.12;
++                                region->nice * 0.10 + region->fishery * 0.12 + pasture * 0.16 + game * 0.05;
      markets[region->state].food += 240.0 * cellScale * productivity;
    }
    for (std::size_t i = 0; i < map.cities.size(); ++i) {

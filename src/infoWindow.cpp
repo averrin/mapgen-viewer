@@ -2,6 +2,7 @@
 #include "mapgen/MapGenerator.hpp"
 #include "mapgen/Region.hpp"
 #include "mapgen/InfoWindow.hpp"
+#include "mapgen/Settlements.hpp"
 #include <SFML/Graphics/RenderWindow.hpp>
 #include <imgui.h>
 #include <cstdint>
@@ -140,6 +141,9 @@ void InfoWindow::draw(Region* currentRegion, MapDetail level, const std::vector<
     ImGui::Text("Minerals: %f", currentRegion->minerals);
     ImGui::Text("Goodness: %f", currentRegion->nice);
     if (currentRegion->fishery > 0.f) ImGui::Text("Fishing: %.0f%%", currentRegion->fishery * 100.f);
+    const auto [pasture, game] = ruralResources(*currentRegion);
+    if (pasture > 0.f) ImGui::Text("Grazing potential: %.0f%%", pasture * 100.f);
+    if (game > 0.f) ImGui::Text("Game habitat: %.0f%%", game * 100.f);
 
     if (city) ImGui::Text("City wealth: %.2f", city->wealth);
     if (currentRegion->state != nullptr) {

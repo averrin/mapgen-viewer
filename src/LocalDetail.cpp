@@ -197,11 +197,16 @@ void appendLocalDetail(LocalDetailMesh& mesh, const LocalCellInput& cell,
   const bool traveled = std::any_of(cell.roadCrossings.begin(), cell.roadCrossings.end(),
                                     [](const auto& road) { return road.traffic > 0; });
   const bool ruralFarm = !town && cell.fertility > 0.6f && traveled && unit() < 0.25f;
+  const bool mine = !town && !cell.site && traveled && cell.elevation > 0.30f && cell.elevation < 1.f &&
+                    cell.minerals > 0.36f && cell.seed % (cell.minerals > 0.68f ? 3 : 6) == 1;
+  const bool pasture = !town && traveled && cell.pasture > 0.55f && cell.seed % 6 == 2 &&
+                       (!cell.site || cell.site == LocalSite::Farm);
+  const bool hunt = !town && !cell.site && cell.game > 0.58f && cell.seed % (traveled ? 11 : 37) == 4;
   const bool ruralMill = !town && traveled && (!cell.site || cell.site == LocalSite::Farm || cell.site == LocalSite::Inn);
   const bool watermill = ruralMill && !waterways.empty() && cell.fertility > 0.34f && cell.seed % 5 == 0;
   const bool windmill = ruralMill && cell.fertility > 0.50f && cell.seed % 7 == 0 &&
                         (cell.cover == VegetationCover::Meadow || cell.cover == VegetationCover::Sparse);
-  if (cell.site || ruralFarm || watermill || windmill) {
+  if (cell.site || ruralFarm || watermill || windmill || mine || pasture || hunt) {
     std::vector<LocalSegment> approaches;
     for (const auto& road : cell.roadCrossings) approaches.emplace_back(cell.center, road.position);
     std::vector<SitePlot> occupied;
@@ -211,12 +216,21 @@ void appendLocalDetail(LocalDetailMesh& mesh, const LocalCellInput& cell,
       occupied.push_back(*plot);
       return true;
     };
-    const auto primary = cell.site ? cell.site : ruralFarm ? std::optional{LocalSite::Farm} : std::nullopt;
+    auto primary = cell.site;
+    if (!primary) {
+      if (mine) primary = LocalSite::Mine;
+      else if (pasture) primary = LocalSite::Pasture;
+      else if (hunt) primary = LocalSite::HuntingCamp;
+      else if (ruralFarm) primary = LocalSite::Farm;
+    }
     const bool settled = primary && (*primary != LocalSite::Inn || traveled) && publish(*primary);
-    const bool hasWatermill = watermill && publish(LocalSite::Mill);
-    if (windmill && !hasWatermill) publish(LocalSite::Windmill);
     if (settled && !town && (*primary == LocalSite::Inn ||
         (*primary == LocalSite::Farm && (cell.site || cell.seed % 3 == 0)))) publish(LocalSite::Well);
+    if (pasture && cell.site == LocalSite::Farm) publish(LocalSite::Pasture);
+    if (!settled || primary == LocalSite::Farm || primary == LocalSite::Inn) {
+      const bool hasWatermill = watermill && publish(LocalSite::Mill);
+      if (windmill && !hasWatermill) publish(LocalSite::Windmill);
+    }
   }
   if (!town) return;
 
@@ -313,6 +327,8 @@ const char* localSiteName(LocalSite site) {
   case LocalSite::Market: return "Market";
   case LocalSite::Mine: return "Mine";
   case LocalSite::Farm: return "Farm";
+  case LocalSite::Pasture: return "Livestock pasture";
+  case LocalSite::HuntingCamp: return "Hunting camp";
   case LocalSite::Inn: return "Roadside inn";
   case LocalSite::Fort: return "Fort";
   case LocalSite::Lighthouse: return "Lighthouse";

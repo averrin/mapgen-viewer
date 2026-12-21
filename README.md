@@ -84,8 +84,10 @@ civic squares, markets, and denser street fronts. Ports and fishing villages
 build piers along the shore, and forts, mines, farms, inns, caves, and lighthouses
 have their own layouts. Slopes and waterways shape the street network.
 At close zoom, short tracks join rural buildings to the road network.
-Watermills sit on accessible riverbanks, and windmills serve farms and roads
-in open country. Busy roads get first choice of bridge sites. Wider crossings
+Watermills sit directly against accessible riverbanks, and windmills serve
+farms and roads in open country. Rich deposits near roads have small mines.
+Grazing country has fenced pastures, and wooded areas have hunting camps.
+Livestock and game also contribute to the regional food supply. Busy roads get first choice of bridge sites. Wider crossings
 cost more to build, so roads can share a bridge, ford a narrow reach with
 gentle banks, or take a short dry route around a river end. Small streams
 follow the terrain into rivers,
