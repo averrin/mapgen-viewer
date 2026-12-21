@@ -772,7 +772,8 @@ RiverRoadPlan RiverGeometry::planRoads(const std::vector<RiverRoad>& roads,
             ford->waterWidth > fordWidthLimit(road.traffic)) continue;
         ford->kind = CrossingKind::Ford;
         const auto before = lowestCost;
-        consider(*ford, nullptr, 2.f, false);
+        // Even a natural ford needs accessible tracks down to both banks.
+        consider(*ford, nullptr, 13.f, false);
         if (lowestCost < before) newCrossing = std::move(*ford);
       }
     }
