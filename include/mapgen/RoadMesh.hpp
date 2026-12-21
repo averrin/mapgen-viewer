@@ -56,6 +56,7 @@ private:
 };
 
 using RoadCenterline = std::vector<sf::Vector2f>;
+bool eraseRoadLoops(RoadCenterline& path);
 
 struct RoadMesh {
   std::vector<sf::Vertex> vertices;

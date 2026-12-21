@@ -10,6 +10,8 @@ namespace {
 using Point = sf::Vector2f;
 using Bucket = std::pair<int, int>;
 constexpr float bucketSize = 4.f;
+constexpr int canopyDensity = 200;
+constexpr float maximumPlantRadius = 1.36f;
 
 struct Bounds {
   Point low, high;
@@ -117,8 +119,9 @@ void tuft(std::vector<sf::Vertex>& out, Point point, float radius, sf::Color col
 }
 
 void appendVegetation(LocalDetailMesh& mesh, const std::vector<LocalCellInput>& cells,
-                      const std::vector<RoadClearance>& roads, const RiverGeometry* rivers) {
-  if (std::none_of(cells.begin(), cells.end(), [](const auto& cell) {
+                      const std::vector<RoadClearance>& roads, const RiverGeometry* rivers, int percent) {
+  percent = std::clamp(percent, 0, MapDensity::maximum);
+  if (!percent || std::none_of(cells.begin(), cells.end(), [](const auto& cell) {
         return cell.cover != VegetationCover::None;
       })) return;
 
@@ -150,51 +153,74 @@ void appendVegetation(LocalDetailMesh& mesh, const std::vector<LocalCellInput>& 
     const bool town = cell.use == LocalLandUse::Town;
     const float density = (forest ? 0.11f : sparse ? 0.013f : 0.039f) *
                           (town ? 0.42f : 1.f) * (0.78f + 0.28f * std::clamp(cell.moisture, 0.f, 1.f));
-    const auto limit = std::clamp(static_cast<unsigned>(std::abs(area) * density), 0u, 96u);
-    if (!limit) continue;
+    const auto countAt = [&](int amount) {
+      return std::min(static_cast<unsigned>(std::abs(area) * density * amount / MapDensity::normal),
+                      densityCount(96, amount));
+    };
+    if (!countAt(percent)) continue;
     std::mt19937 random(cell.seed ^ 0x7d340d3bu);
     const auto unit = [&] { return std::generate_canonical<float, 24>(random); };
     const auto size = bounds.high - bounds.low;
     const auto pointInBox = [&] { return bounds.low + Point{unit() * size.x, unit() * size.y}; };
     const std::array groves{pointInBox(), pointInBox(), pointInBox()};
-    std::vector<SitePlot> plants;
-    for (unsigned i = 0; i < limit * 5 && plants.size() < limit; ++i) {
-      const auto grove = groves[random() % groves.size()];
-      const auto point = forest && unit() < 0.53f
-          ? grove + Point{(unit() - 0.5f) * size.x * 0.48f, (unit() - 0.5f) * size.y * 0.48f}
-          : pointInBox();
-      const bool tree = forest ? unit() < 0.89f : !sparse && unit() < 0.17f;
-      const bool shrub = !tree && (sparse || unit() < 0.36f);
-      const float radius = tree ? (rainforest ? 0.88f : 0.68f) + unit() * 0.48f :
-                           shrub ? 0.36f + unit() * 0.31f : 0.35f + unit() * 0.16f;
-      const float footprint = (tree || shrub) ? radius * 1.33f : radius;
-      if (!fits(cell, point, footprint) || !occupied.clear(point, footprint + 0.12f)) continue;
-      if (roads.empty() && std::any_of(cell.roadCrossings.begin(), cell.roadCrossings.end(), [&](const auto& road) {
-            const auto clearance = footprint + 0.98f;
-            return distanceSquared(point, {cell.center, road.position}) < clearance * clearance;
-          })) continue;
-      if (std::any_of(plants.begin(), plants.end(), [&](const SitePlot& plant) {
-            const auto gap = radius + plant.radius;
-            return (point - plant.center).lengthSquared() < gap * gap;
-          })) continue;
-      if (std::any_of(mesh.features.begin(), mesh.features.end(), [&](const LocalFeature& feature) {
-            const auto gap = footprint + feature.radius;
-            return (point - feature.position).lengthSquared() < gap * gap;
-          })) continue;
-      const Point right{footprint, 0.f};
-      const Point down{0.f, footprint};
-      if (rivers && !rivers->dryFootprint({point - right - down, point + right - down,
-                                          point + right + down, point - right + down})) continue;
-      plants.push_back({point, radius});
-      if (tree || shrub) {
-        const sf::Color lit = rainforest ? sf::Color(78, 133, 87) :
-                              tree ? sf::Color(95, 133, 70) : sf::Color(126, 137, 76);
-        const sf::Color dark = rainforest ? sf::Color(37, 89, 61) :
-                               tree ? sf::Color(48, 83, 49) : sf::Color(88, 106, 57);
-        crown(mesh.vegetation, point, radius, unit() * 360.f, lit, dark, tree && !rainforest);
-      } else {
-        tuft(mesh.vegetation, point, radius, {114, 132, 62, 187});
+    std::map<Bucket, std::vector<SitePlot>> plants;
+    unsigned count = 0;
+    const auto populate = [&](unsigned target, unsigned attempts, float spacing) {
+      for (unsigned i = 0; i < attempts && count < target; ++i) {
+        const auto grove = groves[random() % groves.size()];
+        const auto point = forest && unit() < 0.53f
+            ? grove + Point{(unit() - 0.5f) * size.x * 0.48f, (unit() - 0.5f) * size.y * 0.48f}
+            : pointInBox();
+        const bool tree = forest ? unit() < 0.89f : !sparse && unit() < 0.17f;
+        const bool shrub = !tree && (sparse || unit() < 0.36f);
+        const float radius = tree ? (rainforest ? 0.88f : 0.68f) + unit() * 0.48f :
+                             shrub ? 0.36f + unit() * 0.31f : 0.35f + unit() * 0.16f;
+        const float footprint = (tree || shrub) ? radius * 1.33f : radius;
+        if (!fits(cell, point, footprint) || !occupied.clear(point, footprint + 0.12f)) continue;
+        if (roads.empty() && std::any_of(cell.roadCrossings.begin(), cell.roadCrossings.end(), [&](const auto& road) {
+              const auto clearance = footprint + 0.98f;
+              return distanceSquared(point, {cell.center, road.position}) < clearance * clearance;
+            })) continue;
+        bool free = true;
+        const auto reach = spacing * (radius + maximumPlantRadius);
+        const Point margin{reach, reach};
+        nearbyBuckets({point - margin, point + margin}, [&](Bucket bucket) {
+          if (!free) return;
+          const auto found = plants.find(bucket);
+          if (found != plants.end()) {
+            free = std::none_of(found->second.begin(), found->second.end(), [&](const SitePlot& plant) {
+              const auto gap = spacing * (radius + plant.radius);
+              return (point - plant.center).lengthSquared() < gap * gap;
+            });
+          }
+        });
+        if (!free) continue;
+        if (std::any_of(mesh.features.begin(), mesh.features.end(), [&](const LocalFeature& feature) {
+              const auto gap = footprint + feature.radius;
+              return (point - feature.position).lengthSquared() < gap * gap;
+            })) continue;
+        const Point right{footprint, 0.f};
+        const Point down{0.f, footprint};
+        if (rivers && !rivers->dryFootprint({point - right - down, point + right - down,
+                                            point + right + down, point - right + down})) continue;
+        plants[bucketFor(point)].push_back({point, radius});
+        ++count;
+        if (tree || shrub) {
+          const sf::Color lit = rainforest ? sf::Color(78, 133, 87) :
+                                tree ? sf::Color(95, 133, 70) : sf::Color(126, 137, 76);
+          const sf::Color dark = rainforest ? sf::Color(37, 89, 61) :
+                                 tree ? sf::Color(48, 83, 49) : sf::Color(88, 106, 57);
+          crown(mesh.vegetation, point, radius, unit() * 360.f, lit, dark, tree && !rainforest);
+        } else {
+          tuft(mesh.vegetation, point, radius, {114, 132, 62, 187});
+        }
       }
+    };
+    const auto initial = countAt(std::min(percent, canopyDensity));
+    populate(initial, initial * 5, 1.f);
+    if (percent > canopyDensity) {
+      const auto target = count ? (count * percent + canopyDensity / 2) / canopyDensity : countAt(percent);
+      populate(target, (target - count) * 14, 0.61f);
     }
   }
 }

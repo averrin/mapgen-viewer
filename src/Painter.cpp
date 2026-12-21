@@ -133,11 +133,27 @@ std::uint8_t channel(float value) {
     riverGeometry.reset();
     shoreline.reset();
     riverMesh.clear();
-    walkers.clear();
+    travelTrips.clear();
+    travelNodeCount = 0;
+    travelers.clear();
+    boats.clear();
+    waterTrafficReady = false;
+    trafficTime = 0.0;
     invalidate();
   }
 
   void Painter::invalidate() { needUpdate = true; }
+
+  void Painter::setDensity(MapDensity settings) {
+    const auto previous = density;
+    density = settings;
+    if (previous.travelers != density.travelers) {
+      localMap.setTravelerDensity(density.travelers);
+      populateTravelers();
+    }
+    if (previous.boats != density.boats) waterTrafficReady = false;
+    if (previous.vegetation != density.vegetation) localMap.setVegetationDensity(density.vegetation);
+  }
 
   void Painter::cameraChanged() {
     window->setView(camera.view());
@@ -438,16 +454,16 @@ std::uint8_t channel(float value) {
     roadLayer->addMesh(std::move(mesh.vertices));
     roadLayer->addMesh(std::move(mesh.seaVertices));
 
-    walkers.clear();
+    travelTrips.clear();
+    travelers.clear();
+    travelNodeCount = nodes.size();
     if (world) return;
-    std::set<const Region*> starts;
     for (const auto* route : visibleRoutes) {
       const auto& regions = route->regions;
       const auto* first = regions.front();
       const auto* last = regions.back();
-      const bool forward = first->city && !starts.count(first);
-      const bool reverse = last->city && !starts.count(last);
-      if (!forward && !reverse) continue;
+      if (route->seaPath || !first->city || !last->city || first == last ||
+          !std::all_of(regions.begin(), regions.end(), dryLand)) continue;
 
       std::vector<sf::Vector2f> path{graph.nodes()[nodeIndex.at(first)].position};
       const auto append = [&](std::size_t segment, bool forward) {
@@ -458,11 +474,16 @@ std::uint8_t channel(float value) {
         return true;
       };
       bool connected = true;
+      float traffic = 0.f;
+      float distance = 0.f;
       auto previous = nodeIndex.at(first);
       for (std::size_t i = 1; i < regions.size(); ++i) {
         const auto next = nodeIndex.at(regions[i]);
         const auto key = edgeKey(previous, next);
-        const auto& segment = segments[edgeIndex.at(key)];
+        const auto index = edgeIndex.at(key);
+        const auto& segment = segments[index];
+        traffic += edges[index].traffic;
+        distance += (*regions[i]->site - *regions[i - 1]->site).length();
         if (previous == key.first) {
           connected = append(segment.first, true) && (!segment.second || append(*segment.second, true));
         } else {
@@ -472,8 +493,137 @@ std::uint8_t channel(float value) {
         previous = next;
       }
       if (!connected) continue;
-      if (forward && starts.insert(first).second) walkers.emplace_back(path, false, route->seaPath);
-      if (reverse && starts.insert(last).second) walkers.emplace_back(path, true, route->seaPath);
+      const auto from = std::pair{first->site->x, first->site->y};
+      const auto to = std::pair{last->site->x, last->site->y};
+      if (to < from) std::reverse(path.begin(), path.end());
+      const auto journey = std::make_shared<TravelPath>(path);
+      if (journey->length() < 18.f) continue;
+      traffic /= static_cast<float>(regions.size() - 1);
+      const auto demand = std::log1p(traffic) * std::clamp(distance / 120.f, 0.45f, 2.f);
+      const auto a = trafficSeed(sf::Vector2f(*first->site));
+      const auto b = trafficSeed(sf::Vector2f(*last->site));
+      const auto seed = to < from ? b ^ (a * 2246822519u) : a ^ (b * 2246822519u);
+      travelTrips.push_back({edgeKey(nodeIndex.at(first), nodeIndex.at(last)), journey, distance, traffic, demand, seed});
+    }
+
+    std::sort(travelTrips.begin(), travelTrips.end(), [](const TravelTrip& a, const TravelTrip& b) {
+      return std::tie(a.demand, a.seed) > std::tie(b.demand, b.seed);
+    });
+    std::set<EdgeKey> served;
+    travelTrips.erase(std::remove_if(travelTrips.begin(), travelTrips.end(), [&](const TravelTrip& trip) {
+      return !served.insert(trip.ends).second;
+    }), travelTrips.end());
+    populateTravelers();
+  }
+
+  void Painter::populateTravelers() {
+    travelers.clear();
+    if (travelTrips.empty()) return;
+    const auto base = std::clamp(mapgen->map->cities.size() * 3, std::size_t{12}, std::size_t{144});
+    const auto budget = landTravelerCount(static_cast<unsigned>(base), density.travelers);
+    const auto townLimit = landTravelerCount(9, density.travelers);
+    const auto routeLimit = landTravelerCount(5, density.travelers);
+    const auto trafficScale = landTrafficScale(density.travelers);
+    travelers.reserve(budget * 2);
+    // Give each eligible route a departure before adding more on the busy ones.
+    const auto populate = [&](bool pedestrians) {
+      std::vector<unsigned> departures(travelNodeCount);
+      const auto limit = travelers.size() + budget;
+      for (unsigned ordinal = 0; ordinal < routeLimit; ++ordinal) {
+        for (const auto& trip : travelTrips) {
+          if (travelers.size() == limit) return;
+          const auto [first, last] = trip.ends;
+          if (departures[first] >= townLimit || departures[last] >= townLimit) continue;
+          const auto traffic = std::log2(1.f + trip.traffic);
+          const auto slots = pedestrians ? 2.f + traffic / 1.8f :
+                             1.f + traffic / 1.7f + std::min(trip.distance / 190.f, 2.f);
+          if (ordinal + 1 > slots * trafficScale ||
+              (!pedestrians && trip.distance < 65.f && trip.traffic < 8.f)) continue;
+          const auto seed = trip.seed + ordinal * 0x9e3779b9u + (pedestrians ? 0x85ebca6bu : 0u);
+          const auto kind = pedestrians ? TravelKind::Pedestrian :
+                            trip.distance >= 75.f && trip.traffic >= 7.f && seed % 4 != 0 ?
+                            TravelKind::Caravan : TravelKind::Courier;
+          travelers.emplace_back(trip.path, kind, seed);
+          ++departures[first];
+          ++departures[last];
+        }
+      }
+    };
+    populate(false);
+    const auto regionalTravelers = travelers.size();
+    populate(true);
+    if (std::getenv("MAPGEN_LOCAL_PROFILE")) {
+      std::clog << "Land travelers: " << travelers.size() << " (" << regionalTravelers
+                << " regional, " << travelers.size() - regionalTravelers << " local only)\n";
+    }
+  }
+
+  void Painter::buildWaterTraffic() {
+    if (!shoreline || waterTrafficReady || camera.detail() == MapDetail::World) return;
+    waterTrafficReady = true;
+    boats.clear();
+    if (density.boats == 0) return;
+    const auto shipLimit = densityCount(18, density.boats);
+    const auto fishingLimit = densityCount(24, density.boats);
+    const auto portLimit = std::max(1u, densityCount(3, density.boats));
+    const auto water = shoreline->water();
+    using Coordinates = std::pair<double, double>;
+    using Ports = std::pair<Coordinates, Coordinates>;
+    std::map<Ports, RoadCenterline> voyages;
+    for (const auto& [key, route] : mapgen->map->roadMap) {
+      if (!route || !route->seaPath || route->regions.size() < 3) continue;
+      auto regions = route->regions;
+      Coordinates first{regions.front()->site->x, regions.front()->site->y};
+      Coordinates last{regions.back()->site->x, regions.back()->site->y};
+      if (last < first) {
+        std::swap(first, last);
+        std::reverse(regions.begin(), regions.end());
+      }
+      auto path = shippingPath(regions, *water);
+      if (path.size() >= 2 && !voyages.count({first, last})) {
+        voyages.emplace(Ports{first, last}, std::move(path));
+      }
+    }
+    std::vector<std::pair<std::uint32_t, Ports>> order;
+    for (const auto& [ports, path] : voyages) {
+      order.emplace_back(trafficSeed(path.front()) ^ (trafficSeed(path.back()) * 2654435761u), ports);
+    }
+    std::sort(order.begin(), order.end());
+    std::map<Coordinates, unsigned> departures;
+    for (const auto& [seed, ports] : order) {
+      if (boats.size() >= shipLimit) break;
+      if (departures[ports.first] >= portLimit || departures[ports.second] >= portLimit) continue;
+      auto path = std::make_shared<TravelPath>(voyages.at(ports));
+      if (path->length() < 12.f) continue;
+      boats.emplace_back(std::move(path), TravelKind::MerchantShip, seed);
+      ++departures[ports.first];
+      ++departures[ports.second];
+    }
+
+    std::vector<const City*> harbors;
+    for (const auto* city : mapgen->map->cities) {
+      if (city->type == FISHERY || city->type == PORT) harbors.push_back(city);
+    }
+    std::sort(harbors.begin(), harbors.end(), [](const Location* a, const Location* b) {
+      const auto order = [](const Location* site) {
+        return std::pair{site->type != FISHERY, trafficSeed(sf::Vector2f(*site->region->site))};
+      };
+      return order(a) < order(b);
+    });
+    std::vector<sf::Vector2f> fishingGrounds;
+    for (const auto* harbor : harbors) {
+      if (fishingGrounds.size() >= fishingLimit) break;
+      const auto path = fishingPath(*harbor->region, *water);
+      if (path.empty() || std::any_of(fishingGrounds.begin(), fishingGrounds.end(), [&](sf::Vector2f point) {
+            return (point - path.back()).lengthSquared() < 48.f * 48.f;
+          })) continue;
+      boats.emplace_back(std::make_shared<TravelPath>(path), TravelKind::FishingBoat,
+                         trafficSeed(sf::Vector2f(*harbor->region->site)));
+      fishingGrounds.push_back(path.back());
+    }
+    if (std::getenv("MAPGEN_LOCAL_PROFILE")) {
+      std::clog << "Water traffic: " << boats.size() - fishingGrounds.size() << " merchant ships, "
+                << fishingGrounds.size() << " fishing boats\n";
     }
   }
 
@@ -987,32 +1137,46 @@ std::uint8_t channel(float value) {
     window->clear(bgColor);
     window->setView(camera.view());
     const bool local = camera.showsLocalDetail();
+    trafficTime += std::min(elapsed.asSeconds(), 0.1f);
     if (local) localMap.prepare(*mapgen->map);
     drawMap(refreshView);
+    buildWaterTraffic();
     if (local && detailedRoadsBuilt) {
-      localMap.draw(*window, camera.view(), roads, showWalkers,
-                    elapsed.asSeconds(), refreshView, vegetation);
+      localMap.draw(*window, camera.view(), roads, showTraffic,
+                    elapsed.asSeconds(), refreshView, vegetation, trafficTime);
     }
 
     window->setView(sf::View(sf::FloatRect({0.f, 0.f}, sf::Vector2f(size))));
     if (locations) drawLocations();
     if (labels) drawLabels();
-    if (roads && showWalkers && camera.detail() != MapDetail::World) {
-      for (auto& walker : walkers) {
-        walker.advance(std::min(elapsed.asSeconds(), 0.1f));
-        const auto position = walker.shape.getPosition();
-        const sf::Vector2f pixel(window->mapCoordsToPixel(position, camera.view()));
-        if (!visible(pixel, 8.f * uiScale)) continue;
-        if (local && !walker.bySea && riverGeometry && riverGeometry->contains(position)) {
-          const auto feature = localMap.featureAt(position, roads);
-          if (!feature || !isRiverCrossing(feature->kind)) continue;
-        }
-        auto marker = walker.shape;
-        marker.setPosition(pixel);
-        marker.setScale({uiScale, uiScale});
-        window->draw(marker);
-      }
-    }
+    if (showTraffic && camera.detail() != MapDetail::World) drawTraffic();
     drawMark();
     window->setView(camera.view());
+  }
+
+  void Painter::drawTraffic() {
+    trafficVertices.clear();
+    const auto detail = camera.detail();
+    const bool local = camera.showsLocalDetail();
+    const auto& view = camera.view();
+    const auto size = view.getSize();
+    const float padding = 9.f * uiScale * size.x / window->getSize().x;
+    const sf::Vector2f margin{padding, padding};
+    const sf::FloatRect bounds(view.getCenter() - size / 2.f - margin, size + margin * 2.f);
+    const auto draw = [&](const Traveler& traveler) {
+      if (!traveler.visibleAt(detail) || !traveler.intersects(bounds)) return;
+      auto pose = traveler.at(trafficTime);
+      if (!bounds.contains(pose.position)) return;
+      if (local && !traveler.byWater() && riverGeometry && riverGeometry->contains(pose.position)) {
+        const auto feature = localMap.featureAt(pose.position, roads);
+        if (!feature || !isRiverCrossing(feature->kind)) return;
+      }
+      pose.position = sf::Vector2f(window->mapCoordsToPixel(pose.position, view));
+      traveler.appendMarker(trafficVertices, pose, (local ? 0.92f : 0.81f) * uiScale);
+    };
+    if (roads) for (const auto& traveler : travelers) draw(traveler);
+    for (const auto& boat : boats) draw(boat);
+    if (!trafficVertices.empty()) {
+      window->draw(trafficVertices.data(), trafficVertices.size(), sf::PrimitiveType::Triangles);
+    }
   }

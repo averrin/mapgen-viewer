@@ -51,8 +51,26 @@ sf::Vector2f normalized(sf::Vector2f vector, sf::Vector2f fallback) {
 
 Curve makeCurve(sf::Vector2f start, sf::Vector2f finish,
                 sf::Vector2f out, sf::Vector2f in) {
-  const float handle = (finish - start).length() / 3.f;
-  return {start, start + out * handle, finish - in * handle, finish};
+  const auto chord = finish - start;
+  const auto axis = chord.normalized();
+  const auto handle = [&](sf::Vector2f tangent) {
+    return tangent * (chord.length() / 3.f * std::clamp(tangent.dot(axis) * 2.f, 0.f, 1.f));
+  };
+  return {start, start + handle(out), finish - handle(in), finish};
+}
+
+sf::Vector2f roadOffset(const RoadCenterline& path, std::size_t i, float radius) {
+  const auto incoming = i ? path[i] - path[i - 1] : path[1] - path[0];
+  const auto outgoing = i + 1 < path.size() ? path[i + 1] - path[i] : incoming;
+  const auto a = normalized(incoming, {1, 0});
+  const auto b = normalized(outgoing, a);
+  const auto side = normal(normalized(a + b, b));
+  float width = radius / std::max(0.73f, side.dot(normal(b)));
+  const auto aSkew = std::abs(side.dot(a));
+  const auto bSkew = std::abs(side.dot(b));
+  if (aSkew > 0.001f) width = std::min(width, incoming.length() * 0.44f / aSkew);
+  if (bSkew > 0.001f) width = std::min(width, outgoing.length() * 0.44f / bSkew);
+  return side * width;
 }
 
 Stroke roadStyle(const RoadEdge& edge, bool land) {
@@ -92,6 +110,69 @@ sf::Vector2f junctionCorner(const End& left, const End& right) {
   const float length = corner.length();
   return length > limit ? corner * (limit / length) : corner;
 }
+}
+
+bool eraseRoadLoops(RoadCenterline& path) {
+  if (path.size() < 3) return false;
+  constexpr float tolerance = 0.002f;
+  const auto hit = [&](sf::Vector2f a, sf::Vector2f b, sf::Vector2f c, sf::Vector2f d)
+      -> std::optional<sf::Vector2f> {
+    const auto first = b - a;
+    const auto last = d - c;
+    const auto offset = c - a;
+    const auto firstLength = first.length();
+    const auto lastLength = last.length();
+    if (firstLength < tolerance || lastLength < tolerance) return std::nullopt;
+    const auto cross = first.cross(last);
+    if (std::abs(cross) > 0.00001f * firstLength * lastLength) {
+      const auto t = offset.cross(last) / cross;
+      const auto u = offset.cross(first) / cross;
+      if (t >= 0.f && t <= 1.f && u >= 0.f && u <= 1.f) return a + first * t;
+    } else if (std::abs(offset.cross(first)) <= tolerance * firstLength) {
+      const auto at = (d - a).dot(first) / first.lengthSquared();
+      const auto from = offset.dot(first) / first.lengthSquared();
+      if (std::max(at, from) >= 0.f && std::min(at, from) <= 1.f) {
+        return a + first * std::clamp(at, 0.f, 1.f);
+      }
+    }
+    return std::nullopt;
+  };
+
+  bool changed = false;
+  RoadCenterline clean{path.front()};
+  clean.reserve(path.size());
+  for (std::size_t i = 1; i < path.size(); ++i) {
+    const auto next = path[i];
+    if ((next - clean.back()).lengthSquared() < tolerance * tolerance) {
+      changed = true;
+      continue;
+    }
+    const auto tail = clean.back();
+    if (clean.size() >= 2) {
+      const auto previous = clean[clean.size() - 2];
+      const auto into = tail - previous;
+      const auto out = next - tail;
+      if (into.dot(out) < 0.f && std::abs(into.cross(out)) < tolerance * into.length()) {
+        clean.pop_back();
+        changed = true;
+      }
+    }
+    for (std::size_t j = 1; j + 1 < clean.size(); ++j) {
+      if (const auto point = hit(clean[j - 1], clean[j], clean.back(), next)) {
+        clean.resize(j);
+        if ((*point - clean.back()).lengthSquared() >= tolerance * tolerance) clean.push_back(*point);
+        changed = true;
+        break;
+      }
+    }
+    if ((next - clean.back()).lengthSquared() >= tolerance * tolerance) clean.push_back(next);
+  }
+  if (clean.size() < 2) return false;
+  if (changed) {
+    clean.back() = path.back();
+    path = std::move(clean);
+  }
+  return changed;
 }
 
 std::size_t RoadGraph::addNode(RoadPointId id, RoadNode node) {
@@ -154,7 +235,7 @@ RoadMesh buildRoadMesh(const std::vector<RoadNode>& nodes, const std::vector<Roa
       tip.right = position - offset;
       continue;
     }
-    if (links.size() == 2) {
+    if (links.size() == 2 && end(links[0]).direction.dot(end(links[1]).direction) < 0.4f) {
       auto& first = end(links[0]);
       auto& second = end(links[1]);
       first.tangent = normalized(first.direction - second.direction, first.direction);
@@ -218,15 +299,15 @@ RoadMesh buildRoadMesh(const std::vector<RoadNode>& nodes, const std::vector<Roa
     sf::Vertex previousRight{first.right, first.stroke.color};
     for (std::size_t j = 1; j < path.size(); ++j) {
       if (adjusted) traveled += (path[j] - path[j - 1]).length();
-      const float t = adjusted ? traveled / length : static_cast<float>(j) / (path.size() - 1);
+      const float t = adjusted && length > 0.f ? traveled / length : static_cast<float>(j) / (path.size() - 1);
       const float u = 1.f - t;
       const auto position = path[j];
 
       const auto base = mix(startStyle, finishStyle, t);
       const auto style = t < 0.5f ? mix(first.stroke, base, std::min(4.f * t, 1.f))
                                  : mix(second.stroke, base, std::min(4.f * u, 1.f));
-      const auto tangent = adjusted ? path[std::min(j + 1, path.size() - 1)] - path[j - 1] : curve.tangent(t);
-      const auto offset = normal(normalized(tangent, first.direction)) * style.radius;
+      const auto offset = adjusted ? roadOffset(path, j, style.radius)
+                                   : normal(normalized(curve.tangent(t), first.direction)) * style.radius;
       const sf::Vertex left{j + 1 == path.size() ? second.right : position + offset, style.color};
       const sf::Vertex right{j + 1 == path.size() ? second.left : position - offset, style.color};
       vertices.insert(vertices.end(), {previousLeft, previousRight, right, previousLeft, right, left});
@@ -241,19 +322,17 @@ RoadMesh buildRoadMesh(const std::vector<RoadNode>& nodes, const std::vector<Roa
 void replaceRoadPaths(RoadMesh& mesh, const std::vector<RoadEdge>& edges,
                       std::vector<RoadPathEdit> edits) {
   if (edits.empty()) return;
-  std::vector<bool> replaced(edges.size()), blocked(edges.size());
+  std::vector<bool> replaced(edges.size());
   for (const auto& edit : edits) {
     replaced[edit.edge] = true;
-    blocked[edit.edge] = edit.path.empty();
     if (edit.continuation) {
       replaced[*edit.continuation] = true;
-      blocked[*edit.continuation] = edit.path.empty();
     }
   }
   std::vector<sf::Vertex> vertices;
   vertices.reserve(mesh.vertices.size());
   for (std::size_t i = 0; i < mesh.junctionEdges.size(); ++i) {
-    if (blocked[mesh.junctionEdges[i]]) continue;
+    if (replaced[mesh.junctionEdges[i]]) continue;
     const auto triangle = mesh.vertices.begin() + 3 * i;
     vertices.insert(vertices.end(), triangle, triangle + 3);
   }
@@ -268,7 +347,7 @@ void replaceRoadPaths(RoadMesh& mesh, const std::vector<RoadEdge>& edges,
   std::set<std::pair<PointKey, PointKey>> drawn;
   for (auto& edit : edits) {
     const auto& path = edit.path;
-    if (path.empty()) {
+    if (path.size() < 2) {
       mesh.centerlines[edit.edge].clear();
       if (edit.continuation) mesh.centerlines[*edit.continuation].clear();
       continue;
@@ -276,8 +355,7 @@ void replaceRoadPaths(RoadMesh& mesh, const std::vector<RoadEdge>& edges,
     const auto style = roadStyle(edges[edit.edge], true);
     sf::Vector2f lastOffset;
     for (std::size_t i = 0; i < path.size(); ++i) {
-      const auto delta = path[std::min(i + 1, path.size() - 1)] - path[i > 0 ? i - 1 : i];
-      const auto offset = normal(normalized(delta, {1.f, 0.f})) * style.radius;
+      const auto offset = roadOffset(path, i, style.radius);
       if (i > 0) {
         const auto first = path[i - 1];
         const auto second = path[i];

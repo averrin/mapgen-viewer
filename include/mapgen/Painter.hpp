@@ -9,6 +9,7 @@
 #include "mapgen/Layers.hpp"
 #include "mapgen/LocalMap.hpp"
 #include "mapgen/MapCamera.hpp"
+#include "mapgen/MapDensity.hpp"
 #include "mapgen/utils.hpp"
 
 #include "SelbaWard/SelbaWard/Spline.hpp"
@@ -39,7 +40,7 @@ public:
   bool provinceColors = false;
   bool vegetation = true;
   bool relief = true;
-  bool showWalkers = true;
+  bool showTraffic = true;
   bool labels = true;
   bool blur = false;
   bool showSeaRoutes = true;
@@ -56,6 +57,7 @@ public:
   void resetMap(sf::Vector2u size);
   void resetRoutes();
   void invalidate();
+  void setDensity(MapDensity settings);
   void resizeCamera();
   void resetCamera();
   void setDetail(MapDetail level);
@@ -83,6 +85,14 @@ private:
     sf::RectangleShape background;
     bool capital;
     int population;
+  };
+  struct TravelTrip {
+    std::pair<std::size_t, std::size_t> ends;
+    std::shared_ptr<const TravelPath> path;
+    float distance;
+    float traffic;
+    float demand;
+    std::uint32_t seed;
   };
 
   sf::Texture iconAtlas;
@@ -119,7 +129,14 @@ private:
   MapDetail detailBuilt = MapDetail::Regional;
   bool provinceLayersBuilt = false;
   bool detailedRoadsBuilt = false;
-  std::vector<Walker> walkers;
+  MapDensity density;
+  std::vector<TravelTrip> travelTrips;
+  std::size_t travelNodeCount = 0;
+  std::vector<Traveler> travelers;
+  std::vector<Traveler> boats;
+  bool waterTrafficReady = false;
+  std::vector<sf::Vertex> trafficVertices;
+  double trafficTime = 0.0;
   sf::Shader shader_blur;
   float uiScale;
 
@@ -129,6 +146,9 @@ private:
   void drawTerrain();
   void drawRivers();
   void drawRoads();
+  void populateTravelers();
+  void buildWaterTraffic();
+  void drawTraffic();
   void drawBorders();
   void drawProvinceBorders();
   void drawWind();

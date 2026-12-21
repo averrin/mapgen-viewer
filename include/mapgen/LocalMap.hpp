@@ -28,11 +28,13 @@ public:
   std::optional<LocalFeature> featureAt(sf::Vector2f position, bool roads) const;
   void setRiverGeometry(std::shared_ptr<const RiverGeometry> rivers);
   void setShoreline(std::shared_ptr<const Shoreline> shoreline);
+  void setTravelerDensity(int percent);
+  void setVegetationDensity(int percent);
   void setArterialCrossings(std::vector<LocalFeature> features, std::vector<RiverCrossing> crossings,
                          std::map<std::size_t, sf::Vector2f> roadAnchors,
                          std::vector<RoadClearance> mainRoads);
-  void draw(sf::RenderTarget& target, const sf::View& view, bool roads, bool showWalkers,
-            float elapsed, bool waitForVisible, bool vegetation = true);
+  void draw(sf::RenderTarget& target, const sf::View& view, bool roads, bool showTraffic,
+            float elapsed, bool waitForVisible, bool vegetation = true, double trafficTime = 0.0);
 
 private:
   struct Cache;

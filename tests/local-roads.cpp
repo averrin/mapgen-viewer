@@ -9,6 +9,8 @@
 #include "mapgen/Tributaries.hpp"
 #include "mapgen/Vegetation.hpp"
 #include "mapgen/TownLayout.hpp"
+#include "mapgen/TownWalls.hpp"
+#include "mapgen/Walker.hpp"
 
 #include <Edge.h>
 #include <SFML/Graphics/Image.hpp>
@@ -86,6 +88,96 @@ void testRoadOpacity() {
   }
 }
 
+void testRoadLoops() {
+  RoadCenterline path{{0, 0}, {8, 0}, {8, 5}, {4, 5}, {4, -4}, {12, -4}};
+  require(eraseRoadLoops(path) && path == RoadCenterline{{0, 0}, {4, 0}, {4, -4}, {12, -4}},
+          "A river diversion can leave a closed loop where it rejoins the approach");
+  RoadCenterline retraced{{0, 0}, {9, 0}, {3, 0}, {3, 8}};
+  require(eraseRoadLoops(retraced) && retraced == RoadCenterline{{0, 0}, {3, 0}, {3, 8}},
+          "An out-and-back spur was left on the road");
+  RoadCenterline bend{{0, 0}, {9, 0}, {9, 3}, {1, 3}};
+  require(!eraseRoadLoops(bend), "A legitimate bend around a river source was removed");
+
+  const std::vector<RoadEdge> edges{{0, 1, 15}, {0, 2, 15}, {0, 3, 15}};
+  auto mesh = buildRoadMesh({{{10, 10}, true}, {{30, 10}, true}, {{0, 0}, true}, {{0, 20}, true}}, edges);
+  const sf::Vector2f stub{10.22f, 9.9f};
+  require(coveredByStreet(stub, mesh.vertices), "The junction fixture does not cover the original approach");
+  replaceRoadPaths(mesh, edges, {{0, std::nullopt, {{10,10},{10,15},{30,15},{30,10}}}});
+  require(!coveredByStreet(stub, mesh.vertices) && coveredByStreet({17,15}, mesh.vertices),
+          "A dry diversion kept the old road wedge at its junction");
+}
+
+void testTravelPaces() {
+  require(landTravelerCount(144, 500) == 3 * densityCount(144, 200) &&
+          landTravelerCount(5, 500) == 3 * densityCount(5, 200) &&
+          densityCount(18, 500) == 90 && landTravelerCount(144, 0) == 0,
+          "The new density range does not scale land and water traffic as intended");
+  const auto route = std::make_shared<TravelPath>(RoadCenterline{{0, 0}, {0, 0}, {20, 0}});
+  const Traveler foot(route, TravelKind::Pedestrian, 0);
+  const Traveler cart(route, TravelKind::Caravan, 0);
+  const Traveler rider(route, TravelKind::Courier, 0);
+  const Traveler fishing(route, TravelKind::FishingBoat, 0);
+  require(foot.at(1).position.x < cart.at(1).position.x && cart.at(1).position.x < rider.at(1).position.x,
+          "Land travelers move at the same pace");
+  require(fishing.byWater() && !cart.byWater() && fishing.at(6).position.x == 20.f &&
+          fishing.at(10).position.x == 20.f && fishing.at(17).heading.x < 0.f,
+          "The fishing boat doesn't stop at its fishing ground before returning");
+  const Traveler ship(route, TravelKind::MerchantShip, 0);
+  require(ship.byWater() && ship.at(3).position.x == 20.f,
+          "The merchant ship did not reach its offshore berth");
+  require(!foot.visibleAt(MapDetail::Regional) && !fishing.visibleAt(MapDetail::Regional) &&
+          foot.visibleAt(MapDetail::Local) && fishing.visibleAt(MapDetail::Local) &&
+          cart.visibleAt(MapDetail::Regional) && rider.visibleAt(MapDetail::Regional) &&
+          ship.visibleAt(MapDetail::Regional) && !ship.visibleAt(MapDetail::World),
+          "Traffic types did not respect their zoom levels");
+}
+
+void testWaterTraffic() {
+  Cluster land, sea;
+  land.isLand = true;
+  std::array<Region, 4> regions;
+  std::array<Cell, 4> cells{Cell({5., 5.}), Cell({15., 5.}), Cell({25., 5.}), Cell({35., 5.})};
+  std::array<sf::Vector2<double>, 6> corners{{{10., 0.}, {10., 10.}, {20., 0.},
+                                             {20., 10.}, {30., 0.}, {30., 10.}}};
+  std::array<Edge, 3> seams{Edge(&cells[0].site, &cells[1].site, &corners[0], &corners[1]),
+                           Edge(&cells[1].site, &cells[2].site, &corners[2], &corners[3]),
+                           Edge(&cells[2].site, &cells[3].site, &corners[4], &corners[5])};
+  std::array<HalfEdge, 6> halves;
+  std::vector<Region*> voyage;
+  for (std::size_t i = 0; i < regions.size(); ++i) {
+    regions[i].megaCluster = i == 0 || i == 3 ? &land : &sea;
+    regions[i].biom = i == 0 || i == 3 ? biom::GRASS : biom::SHALLOW;
+    regions[i].cell = &cells[i];
+    regions[i].site = &cells[i].site.p;
+    voyage.push_back(&regions[i]);
+  }
+  for (std::size_t i = 0; i < seams.size(); ++i) {
+    halves[2 * i].edge = halves[2 * i + 1].edge = &seams[i];
+    halves[2 * i].site = &cells[i].site;
+    halves[2 * i + 1].site = &cells[i + 1].site;
+    cells[i].halfEdges.push_back(&halves[2 * i]);
+    cells[i + 1].halfEdges.push_back(&halves[2 * i + 1]);
+  }
+  regions[0].neighbors = {&regions[1]};
+  const Shoreline coastline({{{5,5}, {{0,0},{10,0},{10,10},{0,10}}, Surface::Land},
+                             {{15,5}, {{10,0},{20,0},{20,10},{10,10}}, Surface::Sea},
+                             {{25,5}, {{20,0},{30,0},{30,10},{20,10}}, Surface::Sea},
+                             {{35,5}, {{30,0},{40,0},{40,10},{30,10}}, Surface::Land}});
+  const auto water = coastline.water();
+  const auto shipping = shippingPath(voyage, *water);
+  require(shipping.size() >= 4 && water->contains(shipping.front()) && water->contains(shipping.back()) &&
+          water->covers({15,5}, {25,5}) && !water->covers({5,5}, {25,5}),
+          "A ship cannot join the two water cells between neighboring ports");
+  require(fishingPath(regions[0], *water).size() == 2, "A coastal settlement has no fishing trip");
+  regions[1].biom = biom::LAKE;
+  require(shippingPath(voyage, *water).empty() && fishingPath(regions[0], *water).size() == 2,
+          "Water traffic does not distinguish an inland fishery from an ocean trade route");
+  WaterFootprint islands;
+  islands.addFace({14,5}, {{10,0},{18,0},{18,10},{10,10}});
+  islands.addFace({26,5}, {{22,0},{30,0},{30,10},{22,10}});
+  require(!islands.covers({14,5}, {26,5}), "Boat navigation can cut across a strip of land");
+}
+
 void testWholeTown() {
   LocalTownInput town;
   town.center = 0;
@@ -102,7 +194,9 @@ void testWholeTown() {
   appendTownLayout(first, town);
   appendTownLayout(repeated, town);
   require(sameLayout(first, repeated), "The town layout changes when regenerated");
-  require(first.walks.size() == 1 && first.walks.front().back() == town.cells[0].center,
+  require(!first.walks.empty() && std::all_of(first.walks.begin(), first.walks.end(), [&](const auto& walk) {
+            return walk.back() == town.cells[0].center;
+          }),
           "The town walk does not reach its original settlement center");
   for (float crossing : {20.f, 40.f}) {
     require(std::find(first.walks.front().begin(), first.walks.front().end(), sf::Vector2f(crossing, 10.f)) !=
@@ -137,6 +231,69 @@ void testCityScale() {
           }), "A large city has no civic plaza");
 }
 
+void testTownDefenses() {
+  LocalTownInput town;
+  town.capital = true;
+  town.population = 54000;
+  for (std::size_t i = 0; i < 2; ++i) {
+    const auto x = static_cast<float>(24 * i);
+    town.cells.push_back({{{x,0},{x+24,0},{x+24,24},{x,24}}, {x+12,12}, {}, i,
+                          static_cast<unsigned>(710 + i), LocalLandUse::Town, 0.8f});
+  }
+  auto water = std::make_shared<RiverGeometry>();
+  water->addStrip({{{34,-5}}, {{38,-5}}, {{34,30}}, {{38,30}}});
+  town.rivers = water;
+  const std::vector<RoadClearance> roads{{{{-4,12},{51,12}}, 0.85f}};
+  LocalDetailMesh ring;
+  appendTownWalls(ring, town, roads);
+  require(coveredByStreet({0, 5}, ring.buildings) && coveredByStreet({48, 7}, ring.buildings) &&
+          !coveredByStreet({0, 12}, ring.buildings) && !coveredByStreet({48, 12}, ring.buildings) &&
+          !coveredByStreet({24, 5}, ring.buildings) && !coveredByStreet({36, 0}, ring.buildings),
+          "The city wall blocks a road, crosses water, or encloses every town cell separately");
+  require(std::count_if(ring.features.begin(), ring.features.end(), [](const auto& feature) {
+            return feature.kind == LocalSite::CityGate;
+          }) == 2, "A road across the town did not produce both gates");
+
+  LocalTownInput capital;
+  capital.capital = true;
+  capital.population = 46000;
+  capital.cells.push_back({{{0,0},{48,0},{48,48},{0,48}}, {24,24}, {}, 4, 33,
+                           LocalLandUse::Town, 0.8f});
+  capital.cells.front().site = LocalSite::Civic;
+  capital.cells.front().siteName = "Blackstone";
+  LocalDetailMesh capitalMesh;
+  appendTownLayout(capitalMesh, capital, roads);
+  const auto has = [&](LocalSite site) {
+    return std::any_of(capitalMesh.features.begin(), capitalMesh.features.end(),
+                       [&](const auto& feature) { return feature.kind == site; });
+  };
+  require(has(LocalSite::Castle), "The fortified city lacks a castle");
+  require(has(LocalSite::Garrison), "The fortified city lacks a garrison");
+  require(has(LocalSite::CityWall), "The fortified city lacks an outer wall");
+}
+
+void testRoadsideCamps() {
+  LocalCellInput cell{{{0,0},{40,0},{40,40},{0,40}}, {20,20},
+                      {{{RoadPointKind::Crossing, 4, 5}, {40,20}, 18}}, 4, 9,
+                      LocalLandUse::Countryside, 0.25f};
+  cell.cover = VegetationCover::Woodland;
+  cell.game = 0.8f;
+  LocalDetailMesh outlaw, guarded, garrison;
+  appendLocalDetail(outlaw, cell);
+  cell.nearFortification = true;
+  appendLocalDetail(guarded, cell);
+  cell.seed = 10;
+  appendLocalDetail(garrison, cell);
+  const auto has = [](const LocalDetailMesh& mesh, LocalSite site) {
+    return std::any_of(mesh.features.begin(), mesh.features.end(), [&](const auto& feature) {
+      return feature.kind == site;
+    });
+  };
+  require(has(outlaw, LocalSite::BanditCamp) && outlaw.streets.empty() && !has(guarded, LocalSite::BanditCamp) &&
+          has(garrison, LocalSite::Garrison) && !garrison.streets.empty(),
+          "Bandit camps or garrisons ignored woodland, road access, or nearby fortifications");
+}
+
 void testSites() {
   LocalCellInput cell{{{0,0},{40,0},{40,40},{0,40}}, {20,20}, {}, 0, 107,
                       LocalLandUse::Countryside, 0.8f};
@@ -144,7 +301,8 @@ void testSites() {
   std::vector<LocalDetailMesh> sites;
   for (const auto site : {LocalSite::Civic, LocalSite::Market, LocalSite::Port, LocalSite::Fishing,
                           LocalSite::Fort, LocalSite::Mine, LocalSite::Farm, LocalSite::Inn,
-                          LocalSite::Lighthouse, LocalSite::Cave, LocalSite::Pasture, LocalSite::HuntingCamp}) {
+                          LocalSite::Lighthouse, LocalSite::Cave, LocalSite::Pasture, LocalSite::HuntingCamp,
+                          LocalSite::Castle, LocalSite::Garrison, LocalSite::BanditCamp}) {
     LocalDetailMesh layout;
     require(appendSiteLayout(layout, cell, site, {}, river).has_value(), "Site failed to find a plot");
     require(!layout.buildings.empty(), "Site produced no structures");
@@ -693,7 +851,26 @@ void testVegetation() {
   appendVegetation(repeated, {cell}, roads, &water);
   require(!first.vegetation.empty() && sameVertices(first.vegetation, repeated.vegetation),
           "Forest vegetation is missing or changes across cache regeneration");
-  for (const auto& vertex : first.vegetation) {
+  LocalDetailMesh noTrees, sparseForest, denseForest, thickForest, maximumForest;
+  noTrees.features = sparseForest.features = denseForest.features = thickForest.features =
+      maximumForest.features = first.features;
+  appendVegetation(noTrees, {cell}, roads, &water, 0);
+  appendVegetation(sparseForest, {cell}, roads, &water, 50);
+  appendVegetation(denseForest, {cell}, roads, &water, 200);
+  appendVegetation(thickForest, {cell}, roads, &water, 400);
+  appendVegetation(maximumForest, {cell}, roads, &water, 500);
+  require(noTrees.vegetation.empty() && !sparseForest.vegetation.empty() &&
+          sparseForest.vegetation.size() < first.vegetation.size() &&
+          denseForest.vegetation.size() > first.vegetation.size() &&
+          sameVertices(first.vegetation, {denseForest.vegetation.begin(),
+                                         denseForest.vegetation.begin() + first.vegetation.size()}),
+          "Changing density moved existing trees or ignored the requested density");
+  require(thickForest.vegetation.size() > denseForest.vegetation.size() &&
+          sameVertices(denseForest.vegetation, {thickForest.vegetation.begin(),
+                                                thickForest.vegetation.begin() + denseForest.vegetation.size()}) &&
+          maximumForest.vegetation.size() > thickForest.vegetation.size(),
+          "High density removed existing trees or stopped increasing above 200 percent");
+  for (const auto& vertex : maximumForest.vegetation) {
     require(std::abs(vertex.position.y - 22.f) > 1.35f && !water.contains(vertex.position) &&
             (vertex.position - sf::Vector2f(12, 12)).length() >= 3.9f,
             "Vegetation overlaps a road, river, or farmyard");
@@ -711,6 +888,8 @@ void testVegetation() {
   };
   require(trees(first) >= 60 && trees(first) > 3 * trees(meadow),
           "Woodland lost its dense canopy relative to open terrain");
+  require(trees(thickForest) * 10 >= trees(denseForest) * 19,
+          "At 400 percent the extra planting pass did not nearly double the forest");
   cell.cover = VegetationCover::None;
   appendVegetation(barren, {cell}, {}, nullptr);
   require(barren.vegetation.empty(), "Barren terrain grew vegetation");
@@ -855,8 +1034,24 @@ void testStreaming() {
   LocalMap local;
   local.prepare(original->map);
   const auto trees = capture(local, target, 57);
-  require(trees != capture(local, target, 57, false) && trees == capture(local, target, 57),
+  const auto bare = capture(local, target, 57, false);
+  require(trees != bare && trees == capture(local, target, 57),
           "The vegetation toggle did not hide and restore cached trees");
+  local.setVegetationDensity(0);
+  require(capture(local, target, 57) == bare, "Zero density did not clear cached vegetation");
+  local.setVegetationDensity(200);
+  local.draw(target, target.getView(), false, false, 0.f, false);
+  local.setVegetationDensity(50);
+  {
+    LocalMap fresh;
+    fresh.setVegetationDensity(50);
+    fresh.prepare(original->map);
+    const auto sparse = capture(local, target, 57);
+    require(sparse != trees && sparse == capture(fresh, target, 57),
+            "An old vegetation job overwrote the newly selected density");
+  }
+  local.setVegetationDensity(MapDensity::normal);
+  require(capture(local, target, 57) == trees, "Restoring density changed the original trees");
   const auto before = capture(local, target, 0);
   const auto feature = local.featureAt({5.f, 5.f}, false);
   require(feature && feature->name == "West Cave", "Loaded site could not be inspected");
@@ -949,9 +1144,14 @@ int main(int argc, char** argv) {
   try {
     testCrossing();
     testRoadOpacity();
+    testRoadLoops();
+    testTravelPaces();
+    testWaterTraffic();
     testSeaRoutesAtRiverMouth();
     testWholeTown();
     testCityScale();
+    testTownDefenses();
+    testRoadsideCamps();
     testSites();
     testFeatureAccess();
     testRuralResources();

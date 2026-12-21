@@ -1,5 +1,6 @@
 #include "mapgen/TownLayout.hpp"
 #include "mapgen/SiteLayout.hpp"
+#include "mapgen/TownWalls.hpp"
 
 #include <algorithm>
 #include <array>
@@ -164,12 +165,19 @@ std::vector<std::size_t> connectTown(RoadGraph& graph, TownFrontages& fronts,
 }
 
 void addCrossStreets(RoadGraph& graph, TownFrontages& fronts, const std::vector<std::size_t>& anchors,
-                     const LocalTownInput& town, Point axis, unsigned fallback, bool large) {
+                     const LocalTownInput& town, Point axis, unsigned fallback, bool large,
+                     const std::vector<std::vector<SitePlot>>& occupied) {
   const auto cross = perpendicular(axis);
   const std::array directions{cross, -cross, axis, -axis, unit(axis + cross),
                               unit(-axis + cross), unit(-axis - cross), unit(axis - cross)};
   for (std::size_t i = 0; i < town.cells.size(); ++i) {
     const auto& cell = town.cells[i];
+    const auto clear = [&](Point a, Point b) {
+      return std::none_of(occupied[i].begin(), occupied[i].end(), [&](const auto& plot) {
+        const auto margin = plot.radius + 0.62f;
+        return distanceToSegment(plot.center, a, b) < margin * margin;
+      });
+    };
     std::vector<std::size_t> ends;
     const unsigned maxStreets = large ? 5 : 3;
     for (std::size_t j = 0; j < (large ? directions.size() : 4) && ends.size() < maxStreets; ++j) {
@@ -189,7 +197,8 @@ void addCrossStreets(RoadGraph& graph, TownFrontages& fronts, const std::vector<
         if (const auto hit = intersection(cell.center, ray, a, b)) edge = std::min(edge, *hit);
       }
       const auto endpoint = cell.center + (ray - cell.center) * std::min(edge * 0.75f, limit * 0.80f);
-      if ((endpoint - cell.center).lengthSquared() < 3.24f || !inside(cell, endpoint)) continue;
+      if ((endpoint - cell.center).lengthSquared() < 3.24f || !inside(cell, endpoint) ||
+          !clear(cell.center, endpoint)) continue;
       const auto traffic = feederTraffic(endpoint, fronts[i], fallback);
       const auto end = graph.addNode({RoadPointKind::Parcel, cell.parent, j}, {endpoint, true});
       graph.addEdge(anchors[i], end, traffic, RoadKind::Street);
@@ -211,7 +220,7 @@ void addCrossStreets(RoadGraph& graph, TownFrontages& fronts, const std::vector<
       const auto b = graph.nodes()[to].position;
       if (unit(a - cell.center).dot(unit(b - cell.center)) < -0.15f ||
           (b - a).lengthSquared() < 7.f ||
-          waterLimit(a, b, town.waterways) < 1.f) continue;
+          waterLimit(a, b, town.waterways) < 1.f || !clear(a, b)) continue;
       if (std::any_of(fronts[i].begin(), fronts[i].end(), [&](const Frontage& road) {
             const auto hit = intersection(a, b, road.start, road.end);
             return hit && *hit > 0.01f && *hit < 0.99f;
@@ -223,19 +232,46 @@ void addCrossStreets(RoadGraph& graph, TownFrontages& fronts, const std::vector<
   }
 }
 
-std::vector<std::vector<SitePlot>> addCitySites(LocalDetailMesh& mesh, const LocalTownInput& town,
-                                                const TownFrontages& streets, bool large) {
-  std::vector<std::vector<SitePlot>> plots(town.cells.size());
+using TownPlots = std::vector<std::vector<SitePlot>>;
+
+bool reserveSite(LocalDetailMesh& mesh, const LocalTownInput& town, const TownFrontages& streets,
+                 TownPlots& plots, std::size_t index, LocalSite site) {
+  const auto& cell = town.cells[index];
+  std::vector<LocalSegment> segments;
+  for (const auto& road : streets[index]) segments.emplace_back(road.start, road.end);
+  if ((site == LocalSite::Castle || site == LocalSite::Garrison) && segments.empty()) {
+    segments.emplace_back(cell.center, cell.center);
+  }
+  const auto plot = appendSiteLayout(mesh, cell, site, segments, town.waterways, plots[index], town.rivers.get());
+  if (!plot) return false;
+  plots[index].push_back(*plot);
+  const auto& name = town.cells[town.center].siteName;
+  if (site == LocalSite::Castle && !name.empty()) mesh.features.back().name = name + " Castle";
+  return true;
+}
+
+bool reserveFortifiedSite(LocalDetailMesh& mesh, const LocalTownInput& town, const TownFrontages& streets,
+                          TownPlots& plots, LocalSite site) {
+  if (reserveSite(mesh, town, streets, plots, town.center, site)) return true;
+  std::vector<std::size_t> candidates;
+  for (std::size_t i = 0; i < town.cells.size(); ++i) {
+    if (i != town.center && !town.cells[i].site) candidates.push_back(i);
+  }
+  std::stable_sort(candidates.begin(), candidates.end(), [&](std::size_t a, std::size_t b) {
+    return town.cells[a].elevation > town.cells[b].elevation;
+  });
+  return std::any_of(candidates.begin(), candidates.end(),
+                     [&](auto i) { return reserveSite(mesh, town, streets, plots, i, site); });
+}
+
+TownPlots addCitySites(LocalDetailMesh& mesh, const LocalTownInput& town, const TownFrontages& streets,
+                       bool large, TownPlots plots, bool hasCastle, bool hasGarrison) {
   const auto place = [&](std::size_t index, LocalSite site) {
-    std::vector<LocalSegment> segments;
-    for (const auto& road : streets[index]) segments.emplace_back(road.start, road.end);
-    const auto plot = appendSiteLayout(mesh, town.cells[index], site, segments, town.waterways,
-                                       plots[index], town.rivers.get());
-    if (plot) plots[index].push_back(*plot);
-    return plot.has_value();
+    return reserveSite(mesh, town, streets, plots, index, site);
   };
   const auto anchorSite = town.cells[town.center].site;
-  if (anchorSite && *anchorSite != LocalSite::Civic) {
+  const bool fortified = town.capital || anchorSite == LocalSite::Fort;
+  if (anchorSite && *anchorSite != LocalSite::Civic && !(hasCastle && *anchorSite == LocalSite::Fort)) {
     const bool waterfront = *anchorSite == LocalSite::Port || *anchorSite == LocalSite::Fishing;
     auto dockCell = town.center;
     if (waterfront && town.cells[dockCell].shore.empty()) {
@@ -263,6 +299,7 @@ std::vector<std::vector<SitePlot>> addCitySites(LocalDetailMesh& mesh, const Loc
       if (!town.cells[i].site && plots[i].empty() && place(i, LocalSite::Market)) break;
     }
   }
+  if (!hasGarrison && (fortified || large)) reserveFortifiedSite(mesh, town, streets, plots, LocalSite::Garrison);
   if (!place(town.center, LocalSite::Well)) {
     for (std::size_t i = 0; i < town.cells.size(); ++i) {
       if (i != town.center && place(i, LocalSite::Well)) break;
@@ -283,7 +320,7 @@ std::vector<std::vector<SitePlot>> addCitySites(LocalDetailMesh& mesh, const Loc
 }
 
 void addBlocks(LocalDetailMesh& mesh, const LocalTownInput& town, const TownFrontages& streets, bool large,
-               std::vector<std::vector<SitePlot>> occupied) {
+               std::vector<std::vector<SitePlot>> occupied, const std::vector<std::vector<LocalSegment>>& walls) {
   const auto center = town.cells[town.center].center;
   float townRadius = 0.f;
   for (const auto& cell : town.cells) {
@@ -323,6 +360,10 @@ void addBlocks(LocalDetailMesh& mesh, const LocalTownInput& town, const TownFron
                 const float separation = radius + building.radius + 0.12f;
                 return (building.center - position).lengthSquared() < separation * separation;
               })) continue;
+          if (std::any_of(walls[i].begin(), walls[i].end(), [&](const LocalSegment& wall) {
+                const float clearance = radius + 0.62f;
+                return distanceToSegment(position, wall.first, wall.second) < clearance * clearance;
+              })) continue;
           if (std::any_of(town.waterways.begin(), town.waterways.end(), [&](const LocalSegment& water) {
                 const float clearance = radius + 1.30f;
                 return distanceToSegment(position, water.first, water.second) < clearance * clearance;
@@ -355,8 +396,8 @@ void addBlocks(LocalDetailMesh& mesh, const LocalTownInput& town, const TownFron
   }
 }
 
-void appendTownWalk(LocalDetailMesh& mesh, const RoadGraph& graph,
-                    const RoadMesh& strokes, std::size_t center) {
+void appendTownWalks(LocalDetailMesh& mesh, const RoadGraph& graph,
+                     const RoadMesh& strokes, std::size_t center, std::size_t limit) {
   std::vector<std::vector<std::size_t>> connections(graph.nodes().size());
   for (std::size_t i = 0; i < graph.edges().size(); ++i) {
     const auto& edge = graph.edges()[i];
@@ -365,6 +406,7 @@ void appendTownWalk(LocalDetailMesh& mesh, const RoadGraph& graph,
     connections[edge.second].push_back(i);
   }
   std::vector<std::size_t> previous(connections.size(), noLink);
+  std::vector<bool> hasChild(connections.size());
   std::vector<std::size_t> queue{center};
   previous[center] = 0;
   for (std::size_t i = 0; i < queue.size(); ++i) {
@@ -374,29 +416,38 @@ void appendTownWalk(LocalDetailMesh& mesh, const RoadGraph& graph,
       const auto next = edge.first == from ? edge.second : edge.first;
       if (previous[next] != noLink) continue;
       previous[next] = index;
+      hasChild[from] = true;
       queue.push_back(next);
     }
   }
-  if (queue.size() < 2) return;
-
-  auto next = queue.back();
-  auto& walk = mesh.walks.emplace_back(1, graph.nodes()[next].position);
-  while (next != center) {
-    const auto index = previous[next];
-    const auto& edge = graph.edges()[index];
-    const auto& path = strokes.centerlines[index];
-    if (edge.first == next) {
-      walk.insert(walk.end(), path.begin() + 1, path.end());
-      next = edge.second;
-    } else {
-      walk.insert(walk.end(), path.rbegin() + 1, path.rend());
-      next = edge.first;
+  std::vector<Point> destinations;
+  for (auto node = queue.rbegin(); node != queue.rend() && destinations.size() < limit; ++node) {
+    if (*node == center || hasChild[*node]) continue;
+    const auto destination = graph.nodes()[*node].position;
+    if (std::any_of(destinations.begin(), destinations.end(), [&](Point point) {
+          return (point - destination).lengthSquared() < 49.f;
+        })) continue;
+    auto next = *node;
+    auto& walk = mesh.walks.emplace_back(1, destination);
+    while (next != center) {
+      const auto index = previous[next];
+      const auto& edge = graph.edges()[index];
+      const auto& path = strokes.centerlines[index];
+      if (edge.first == next) {
+        walk.insert(walk.end(), path.begin() + 1, path.end());
+        next = edge.second;
+      } else {
+        walk.insert(walk.end(), path.rbegin() + 1, path.rend());
+        next = edge.first;
+      }
     }
+    destinations.push_back(destination);
   }
 }
 }
 
-void appendTownLayout(LocalDetailMesh& mesh, const LocalTownInput& town) {
+void appendTownLayout(LocalDetailMesh& mesh, const LocalTownInput& town,
+                      const std::vector<RoadClearance>& arterialRoads) {
   if (town.cells.empty() || town.center >= town.cells.size()) return;
 
   TownFrontages fronts(town.cells.size());
@@ -417,7 +468,13 @@ void appendTownLayout(LocalDetailMesh& mesh, const LocalTownInput& town) {
   const bool large = town.population >= 20000 || town.cells.size() >= 3;
   std::vector<std::pair<std::size_t, std::size_t>> seams;
   const auto anchors = connectTown(graph, fronts, town, traffic, seams);
-  addCrossStreets(graph, fronts, anchors, town, axis, traffic, large);
+  TownPlots plots(town.cells.size());
+  const auto& center = town.cells[town.center];
+  const bool fortified = town.capital || center.site == LocalSite::Fort;
+  const bool hasCastle = (fortified || (town.population >= 32000 && center.seed % 3 == 0)) &&
+                         reserveFortifiedSite(mesh, town, fronts, plots, LocalSite::Castle);
+  const bool hasGarrison = fortified && reserveFortifiedSite(mesh, town, fronts, plots, LocalSite::Garrison);
+  addCrossStreets(graph, fronts, anchors, town, axis, traffic, large, plots);
   auto strokes = buildRoadMesh(graph.nodes(), graph.edges(), town.rivers.get());
   if (town.rivers) {
     std::vector<RiverRoad> riverRoads;
@@ -444,6 +501,24 @@ void appendTownLayout(LocalDetailMesh& mesh, const LocalTownInput& town) {
     }
   }
   mesh.streets.insert(mesh.streets.end(), strokes.vertices.begin(), strokes.vertices.end());
-  appendTownWalk(mesh, graph, strokes, anchors[town.center]);
-  addBlocks(mesh, town, fronts, large, addCitySites(mesh, town, fronts, large));
+  appendTownWalks(mesh, graph, strokes, anchors[town.center], large ? 4 : 2);
+  std::vector<std::vector<LocalSegment>> walls(town.cells.size());
+  if (large || town.capital || town.cells[town.center].site == LocalSite::Fort) {
+    auto roads = arterialRoads;
+    if (roads.empty()) {
+      for (const auto& cell : town.cells) {
+        for (const auto& road : cell.roadCrossings) {
+          roads.push_back({{cell.center, road.position}, landRoadRadius({0, 0, road.traffic})});
+        }
+      }
+    }
+    for (std::size_t i = 0; i < strokes.centerlines.size(); ++i) {
+      const auto& path = strokes.centerlines[i];
+      const auto radius = landRoadRadius(graph.edges()[i]);
+      for (std::size_t j = 1; j < path.size(); ++j) roads.push_back({{path[j - 1], path[j]}, radius});
+    }
+    walls = appendTownWalls(mesh, town, roads);
+  }
+  plots = addCitySites(mesh, town, fronts, large, std::move(plots), hasCastle, hasGarrison);
+  addBlocks(mesh, town, fronts, large, std::move(plots), walls);
 }

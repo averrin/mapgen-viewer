@@ -26,4 +26,5 @@ struct LocalTownInput {
   std::shared_ptr<const std::vector<RiverCrossing>> arterialCrossings;
 };
 
-void appendTownLayout(LocalDetailMesh& mesh, const LocalTownInput& town);
+void appendTownLayout(LocalDetailMesh& mesh, const LocalTownInput& town,
+                      const std::vector<RoadClearance>& arterialRoads = {});

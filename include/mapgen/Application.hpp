@@ -14,6 +14,7 @@
 
 #include "mapgen/Administration.hpp"
 #include "mapgen/MapCamera.hpp"
+#include "mapgen/MapDensity.hpp"
 #include "mapgen/LocalDetail.hpp"
 
 #include "mapgen/Progress.hpp"
@@ -51,6 +52,7 @@ private:
 
   bool fillDisplay;
   sf::RenderWindow window;
+  MapDensity density;
   std::unique_ptr<Gui> gui;
   std::unique_ptr<MapGenerator> mapgen;
   Administration administration;

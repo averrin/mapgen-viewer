@@ -3,9 +3,11 @@
 #include <filesystem>
 #include <SFML/Graphics/RenderWindow.hpp>
 
+struct MapDensity;
+
 class Gui {
 public:
-  Gui(sf::RenderWindow& window, const std::filesystem::path& font, float scale);
+  Gui(sf::RenderWindow& window, const std::filesystem::path& font, float scale, MapDensity& density);
   ~Gui();
 
   Gui(const Gui&) = delete;
@@ -15,6 +17,7 @@ public:
   void beginFrame(sf::Time elapsed);
   void drawWorkspace(bool visible);
   void render();
+  void settingsChanged();
 
   bool capturesKeyboard() const;
   bool capturesMouse() const;

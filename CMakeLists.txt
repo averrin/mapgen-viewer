@@ -89,6 +89,7 @@ add_executable(mapgen
   src/SiteLayout.cpp
   src/LocalMap.cpp
   src/TownLayout.cpp
+  src/TownWalls.cpp
   src/Administration.cpp
   src/MapCamera.cpp
   src/Painter.cpp
@@ -131,6 +132,7 @@ if(BUILD_TESTING)
     src/SiteLayout.cpp
     src/LocalMap.cpp
     src/TownLayout.cpp
+    src/TownWalls.cpp
     src/RoadMesh.cpp
     src/RiverGeometry.cpp
     src/Tributaries.cpp

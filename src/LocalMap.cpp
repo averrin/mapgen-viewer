@@ -39,6 +39,12 @@ struct CellSource {
   std::uint32_t seed;
 };
 
+struct LocalWalk {
+  std::shared_ptr<const TravelPath> path;
+  std::uint32_t seed;
+  unsigned count;
+};
+
 struct Tile {
   std::vector<CellSource> cells;
   const City* town = nullptr;
@@ -47,7 +53,9 @@ struct Tile {
   std::unique_ptr<Layer> streets;
   std::unique_ptr<Layer> buildings;
   std::unique_ptr<Layer> vegetation;
-  std::vector<Walker> walkers;
+  int vegetationDensity = MapDensity::normal;
+  std::vector<LocalWalk> walks;
+  std::vector<Traveler> travelers;
   std::vector<LocalFeature> features;
   std::size_t lastVisible = 0;
   bool queued = false;
@@ -104,22 +112,6 @@ void includeBounds(sf::FloatRect& bounds, sf::Vector2f point) {
   bounds.position = {std::min(bounds.position.x, point.x), std::min(bounds.position.y, point.y)};
   bounds.size = sf::Vector2f(std::max(oldMax.x, point.x), std::max(oldMax.y, point.y)) - bounds.position;
 }
-
-std::optional<sf::Vector2f> sharedEdgeCrossing(const Region& first, const Region& second) {
-  if (!first.cell || !second.cell) return std::nullopt;
-  for (const auto* half : first.cell->halfEdges) {
-    const auto* edge = half->edge;
-    if (!edge || !edge->lSite || !edge->rSite || !edge->vertA || !edge->vertB) continue;
-    const auto* other = edge->lSite == half->site ? edge->rSite : edge->lSite;
-    if (other->cell != second.cell) continue;
-    const auto delta = *edge->vertB - *edge->vertA;
-    if (delta.lengthSquared() <= 0.000001) continue;
-    const auto middle = (*first.site + *second.site) / 2.0;
-    const auto fraction = std::clamp((middle - *edge->vertA).dot(delta) / delta.lengthSquared(), 0.12, 0.88);
-    return sf::Vector2f(*edge->vertA + delta * fraction);
-  }
-  return std::nullopt;
-}
 }
 
 std::optional<sf::Vector2f> localRoadCrossing(const Region& first, const Region& second) {
@@ -149,6 +141,23 @@ struct LocalMap::Cache {
   std::size_t jobRevision = 0;
   std::size_t frame = 0;
   bool indexed = false;
+  int travelerDensity = MapDensity::normal;
+  int vegetationDensity = MapDensity::normal;
+
+  bool ready(const Tile& tile) const {
+    return tile.parcels && tile.vegetationDensity == vegetationDensity;
+  }
+
+  void populateTravelers(Tile& tile) const {
+    tile.travelers.clear();
+    for (const auto& walk : tile.walks) {
+      const auto count = landTravelerCount(walk.count, travelerDensity);
+      for (unsigned i = 0; i < count; ++i) {
+        tile.travelers.emplace_back(walk.path, TravelKind::Pedestrian,
+                                    walk.seed + i * 0x9e3779b9u, 0.65f);
+      }
+    }
+  }
 
   void index(const Map& map) {
     indexed = true;
@@ -219,20 +228,24 @@ struct LocalMap::Cache {
       tile.buildings->addMesh(std::move(result.mesh.buildings));
       tile.vegetation = std::make_unique<Layer>("local vegetation");
       tile.vegetation->addMesh(std::move(result.mesh.vegetation));
-      tile.walkers.clear();
+      tile.vegetationDensity = vegetationDensity;
+      tile.walks.clear();
       tile.features = std::move(result.mesh.features);
       for (const auto& path : result.mesh.walks) {
-        auto& walker = tile.walkers.emplace_back(path, false);
-        walker.shape.setRadius(0.36f);
-        walker.shape.setOrigin({0.36f, 0.36f});
-        walker.shape.setOutlineThickness(0.08f);
+        auto route = std::make_shared<TravelPath>(path);
+        if (route->length() < 7.f) continue;
+        const auto seed = trafficSeed(path.front());
+        const auto limit = tile.town && tile.town->population >= 22000 ? 5u : 3u;
+        const auto count = std::min(limit, 1u + static_cast<unsigned>(route->length() / 7.f));
+        tile.walks.push_back({std::move(route), seed, count});
       }
+      populateTravelers(tile);
       tile.queued = false;
   }
 
   void generate(std::vector<TileInput> inputs) {
     jobRevision = revision;
-    job = std::async(std::launch::async, [inputs = std::move(inputs)] {
+    job = std::async(std::launch::async, [inputs = std::move(inputs), density = vegetationDensity] {
       std::vector<TileResult> results;
       results.reserve(inputs.size());
       for (const auto& input : inputs) {
@@ -241,9 +254,9 @@ struct LocalMap::Cache {
           appendLocalDetail(result.mesh, cell, input.layout.waterways, input.layout.rivers.get());
         }
         if (input.layout.rivers) input.layout.rivers->clipRoads(result.mesh.streets);
-        if (input.isTown) appendTownLayout(result.mesh, input.layout);
+        if (input.isTown) appendTownLayout(result.mesh, input.layout, input.mainRoads);
         if (input.layout.rivers) input.layout.rivers->clipRoads(result.mesh.ground);
-        appendVegetation(result.mesh, input.layout.cells, input.mainRoads, input.layout.rivers.get());
+        appendVegetation(result.mesh, input.layout.cells, input.mainRoads, input.layout.rivers.get(), density);
         results.push_back(std::move(result));
       }
       return results;
@@ -266,6 +279,12 @@ struct LocalMap::Cache {
       const auto [pasture, game] = ruralResources(*region);
       cell.pasture = pasture;
       cell.game = game;
+      if (!input.isTown) {
+        cell.nearFortification = std::any_of(region->neighbors.begin(), region->neighbors.end(), [](const auto* neighbor) {
+          const auto* city = neighbor->urbanCity ? neighbor->urbanCity : neighbor->city;
+          return city && (city->isCapital || city->type == FORT || city->population >= 20000);
+        });
+      }
       if (shoreline) {
         cell.boundary = shoreline->boundary(cell.parent);
         cell.shoreBlend = shoreline->edges(cell.parent);
@@ -368,7 +387,8 @@ struct LocalMap::Cache {
       outside[i]->streets.reset();
       outside[i]->buildings.reset();
       outside[i]->vegetation.reset();
-      outside[i]->walkers.clear();
+      outside[i]->walks.clear();
+      outside[i]->travelers.clear();
       outside[i]->features.clear();
     }
   }
@@ -418,6 +438,25 @@ void LocalMap::setRiverGeometry(std::shared_ptr<const RiverGeometry> rivers) {
 void LocalMap::setShoreline(std::shared_ptr<const Shoreline> shoreline) {
   cache->shoreline = std::move(shoreline);
 }
+
+void LocalMap::setTravelerDensity(int percent) {
+  auto& state = *cache;
+  state.travelerDensity = std::clamp(percent, 0, MapDensity::maximum);
+  for (auto& [key, tile] : state.tiles) {
+    if (tile.parcels) state.populateTravelers(tile);
+  }
+}
+
+void LocalMap::setVegetationDensity(int percent) {
+  auto& state = *cache;
+  percent = std::clamp(percent, 0, MapDensity::maximum);
+  if (state.vegetationDensity == percent) return;
+  state.vegetationDensity = percent;
+  ++state.revision;
+  state.pending.clear();
+  for (auto& [key, tile] : state.tiles) tile.queued = false;
+}
+
 void LocalMap::setArterialCrossings(std::vector<LocalFeature> features, std::vector<RiverCrossing> crossings,
                                  std::map<std::size_t, sf::Vector2f> roadAnchors,
                                  std::vector<RoadClearance> mainRoads) {
@@ -450,8 +489,8 @@ std::optional<LocalFeature> LocalMap::featureAt(sf::Vector2f position, bool road
   return found ? std::optional<LocalFeature>(*found) : std::nullopt;
 }
 
-void LocalMap::draw(sf::RenderTarget& target, const sf::View& view, bool roads, bool showWalkers,
-                    float elapsed, bool waitForVisible, bool vegetation) {
+void LocalMap::draw(sf::RenderTarget& target, const sf::View& view, bool roads, bool showTraffic,
+                    float elapsed, bool waitForVisible, bool vegetation, double trafficTime) {
   auto& state = *cache;
   const bool profiling = state.profile && state.frame < 1200;
   const auto started = profiling ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -512,7 +551,7 @@ void LocalMap::draw(sf::RenderTarget& target, const sf::View& view, bool roads, 
     const auto uploadFrom = [&](const auto& batch) {
       for (const auto& item : batch) {
         const auto* tile = item.second;
-        if (tile->parcels || !tile->queued) continue;
+        if (state.ready(*tile) || !tile->queued) continue;
         const auto result = std::find_if(state.pending.begin(), state.pending.end(),
                                          [&](const auto& entry) { return entry.key == item.first; });
         if (result == state.pending.end()) continue;
@@ -527,21 +566,21 @@ void LocalMap::draw(sf::RenderTarget& target, const sf::View& view, bool roads, 
       }
     };
     uploadFrom(tiles);
-    const auto missing = std::count_if(tiles.begin(), tiles.end(), [](const auto& entry) {
-      return !entry.second->parcels;
+    const auto missing = std::count_if(tiles.begin(), tiles.end(), [&](const auto& entry) {
+      return !state.ready(*entry.second);
     });
     if (!waitForVisible && missing == 0) uploadFrom(upcoming);
 
     if (!state.job.valid()) {
       std::vector<TileInput> inputs;
       for (const auto& [key, tile] : tiles) {
-        if (tile->parcels || tile->queued) continue;
+        if (state.ready(*tile) || tile->queued) continue;
         inputs.push_back(state.copyTile(key, *tile));
         if (inputs.size() == 4) break;
       }
       if (missing == 0 && !waitForVisible && state.pending.size() < 6) {
         for (const auto& [key, tile] : upcoming) {
-          if (tile->parcels || tile->queued) continue;
+          if (state.ready(*tile) || tile->queued) continue;
           inputs.push_back(state.copyTile(key, *tile));
           if (++prefetched == 2) break;
         }
@@ -555,32 +594,41 @@ void LocalMap::draw(sf::RenderTarget& target, const sf::View& view, bool roads, 
     if (tile->parcels) tile->parcels->drawGeometry(target);
   }
   for (const auto& [key, tile] : tiles) {
-    if (vegetation && tile->vegetation) tile->vegetation->drawGeometry(target);
+    if (vegetation && state.vegetationDensity && tile->vegetation) tile->vegetation->drawGeometry(target);
     if (tile->streets && roads) tile->streets->drawGeometry(target);
     if (tile->buildings) tile->buildings->drawGeometry(target);
   }
-  if (roads && showWalkers) {
+  unsigned shown = 0;
+  const auto visibleLimit = landTravelerCount(64, state.travelerDensity);
+  if (roads && showTraffic && visibleLimit) {
+    std::vector<sf::Vertex> markers;
     for (const auto& [key, tile] : tiles) {
-      for (auto& walker : tile->walkers) {
-        walker.advance(std::min(elapsed, 0.1f), 7.f);
-        const auto position = walker.shape.getPosition();
-        if (state.rivers && state.rivers->contains(position)) {
-          const auto feature = featureAt(position, roads);
+      for (const auto& traveler : tile->travelers) {
+        if (!traveler.intersects(visible)) continue;
+        const auto pose = traveler.at(trafficTime);
+        if (!visible.contains(pose.position)) continue;
+        if (state.rivers && state.rivers->contains(pose.position)) {
+          const auto feature = featureAt(pose.position, roads);
           if (!feature || !isRiverCrossing(feature->kind)) continue;
         }
-        target.draw(walker.shape);
+        traveler.appendMarker(markers, pose, 0.18f);
+        if (++shown == visibleLimit) break;
       }
+      if (shown == visibleLimit) break;
+    }
+    if (!markers.empty()) {
+      target.draw(markers.data(), markers.size(), sf::PrimitiveType::Triangles);
     }
   }
   state.evict();
   if (profiling) {
-    const auto ready = std::count_if(tiles.begin(), tiles.end(), [](const auto& entry) {
-      return entry.second->parcels != nullptr;
+    const auto ready = std::count_if(tiles.begin(), tiles.end(), [&](const auto& entry) {
+      return state.ready(*entry.second);
     });
     const auto duration = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started);
     std::clog << "Local frame " << state.frame << ' ' << center.x << ' ' << center.y
               << ' ' << ready << '/' << tiles.size() << " upload=" << uploaded
-              << " prefetch=" << prefetched << " ms=" << duration.count()
+              << " prefetch=" << prefetched << " walkers=" << shown << " ms=" << duration.count()
               << " dt=" << elapsed * 1000.f << '\n';
   }
 }

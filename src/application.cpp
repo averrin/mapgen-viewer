@@ -58,7 +58,7 @@ Application::Application(const std::filesystem::path& assets, const std::string&
   }
   window.setVerticalSyncEnabled(true);
 
-  gui = std::make_unique<Gui>(window, assets / "font.ttf", uiScale);
+  gui = std::make_unique<Gui>(window, assets / "font.ttf", uiScale, density);
   const auto size = window.getSize();
   mapgen = std::make_unique<MapGenerator>(size.x, size.y);
   const auto now = std::chrono::system_clock::now().time_since_epoch();
@@ -259,7 +259,7 @@ void Application::processKey(sf::Keyboard::Key key) {
     painter->invalidate();
     break;
   case Key::W:
-    painter->showWalkers = !painter->showWalkers;
+    painter->showTraffic = !painter->showTraffic;
     break;
   case Key::S:
     saveImage = true;
@@ -342,6 +342,25 @@ void Application::drawControls() {
       pendingJob = Job::Generate;
     }
 
+    ImGui::SeparatorText("Density");
+    const auto slider = [](const char* label, int& value, const char* help) {
+      ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.f);
+      ImGui::SliderInt(label, &value, 0, MapDensity::maximum, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+      const bool changed = ImGui::IsItemDeactivatedAfterEdit();
+      ImGui::SetItemTooltip("%s", help);
+      return changed;
+    };
+    bool changed = slider("Travelers", density.travelers, "Land traffic between settlements and on local streets");
+    changed |= slider("Boats", density.boats, "Merchant ships and local fishing boats");
+    changed |= slider("Trees and shrubs", density.vegetation, "Plant cover on the local map at 4x and above");
+    if (ImGui::Button("Reset densities")) {
+      density = {};
+      changed = true;
+    }
+    if (changed) {
+      painter->setDensity(density);
+      gui->settingsChanged();
+    }
     ImGui::TreePop();
   }
   if (ImGui::TreeNode("Special layers")) {
@@ -378,7 +397,7 @@ void Application::drawControls() {
     if (ImGui::Checkbox("Roads", &painter->roads)) {
       painter->invalidate();
     }
-    ImGui::Checkbox("Route markers", &painter->showWalkers);
+    ImGui::Checkbox("Travelers and boats", &painter->showTraffic);
     ImGui::Checkbox("Vegetation", &painter->vegetation);
     if (ImGui::Checkbox("Labels", &painter->labels)) {
       painter->invalidate();
@@ -408,7 +427,7 @@ void Application::drawControls() {
         "R  Random map\nL  Start simulation\nU  Toggle panels\n"
         "I  Inspect map\nM  Distance ruler\nRight click  Lock selection\n"
         "P  Roads\nN  Labels\nB  Water blur\nA  State areas\nT  Textures\n"
-        "W  Route markers\nS  Save PNG\nH  Temperature\nV  Verbose layers\nEsc  Exit");
+        "W  Travelers and boats\nS  Save PNG\nH  Temperature\nV  Verbose layers\nEsc  Exit");
   }
 }
 
@@ -620,6 +639,7 @@ void Application::drawJobProgress() {
 void Application::run() {
   sf::Clock delta;
   sf::Clock displayRefresh;
+  bool settingsLoaded = false;
   while (!closeRequested) {
     if (fillDisplay && displayRefresh.getElapsedTime() > sf::milliseconds(250)) {
       displayRefresh.restart();
@@ -649,6 +669,10 @@ void Application::run() {
 
     const auto elapsed = delta.restart();
     gui->beginFrame(elapsed);
+    if (!settingsLoaded) {
+      painter->setDensity(density);
+      settingsLoaded = true;
+    }
     gui->drawWorkspace(showUI);
     if (backgroundJob.valid()) {
       window.clear(sf::Color(23, 23, 23));

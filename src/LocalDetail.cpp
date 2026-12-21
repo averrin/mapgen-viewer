@@ -202,11 +202,16 @@ void appendLocalDetail(LocalDetailMesh& mesh, const LocalCellInput& cell,
   const bool pasture = !town && traveled && cell.pasture > 0.55f && cell.seed % 6 == 2 &&
                        (!cell.site || cell.site == LocalSite::Farm);
   const bool hunt = !town && !cell.site && cell.game > 0.58f && cell.seed % (traveled ? 11 : 37) == 4;
+  const bool garrison = !town && !cell.site && cell.nearFortification && cell.seed % 7 == 3 &&
+                        std::any_of(cell.roadCrossings.begin(), cell.roadCrossings.end(),
+                                    [](const auto& road) { return road.traffic >= 8; });
+  const bool bandits = !town && !cell.site && !cell.nearFortification && traveled &&
+                       cell.game > 0.58f && cell.seed % 23 == 9;
   const bool ruralMill = !town && traveled && (!cell.site || cell.site == LocalSite::Farm || cell.site == LocalSite::Inn);
   const bool watermill = ruralMill && !waterways.empty() && cell.fertility > 0.34f && cell.seed % 5 == 0;
   const bool windmill = ruralMill && cell.fertility > 0.50f && cell.seed % 7 == 0 &&
                         (cell.cover == VegetationCover::Meadow || cell.cover == VegetationCover::Sparse);
-  if (cell.site || ruralFarm || watermill || windmill || mine || pasture || hunt) {
+  if (cell.site || ruralFarm || watermill || windmill || mine || pasture || hunt || garrison || bandits) {
     std::vector<LocalSegment> approaches;
     for (const auto& road : cell.roadCrossings) approaches.emplace_back(cell.center, road.position);
     std::vector<SitePlot> occupied;
@@ -218,7 +223,9 @@ void appendLocalDetail(LocalDetailMesh& mesh, const LocalCellInput& cell,
     };
     auto primary = cell.site;
     if (!primary) {
-      if (mine) primary = LocalSite::Mine;
+      if (garrison) primary = LocalSite::Garrison;
+      else if (bandits) primary = LocalSite::BanditCamp;
+      else if (mine) primary = LocalSite::Mine;
       else if (pasture) primary = LocalSite::Pasture;
       else if (hunt) primary = LocalSite::HuntingCamp;
       else if (ruralFarm) primary = LocalSite::Farm;
@@ -331,6 +338,11 @@ const char* localSiteName(LocalSite site) {
   case LocalSite::HuntingCamp: return "Hunting camp";
   case LocalSite::Inn: return "Roadside inn";
   case LocalSite::Fort: return "Fort";
+  case LocalSite::Castle: return "Castle";
+  case LocalSite::CityWall: return "City wall";
+  case LocalSite::CityGate: return "City gate";
+  case LocalSite::Garrison: return "Garrison";
+  case LocalSite::BanditCamp: return "Bandit camp";
   case LocalSite::Lighthouse: return "Lighthouse";
   case LocalSite::Cave: return "Cave";
   case LocalSite::Mill: return "Watermill";

@@ -98,6 +98,9 @@ float preferredSize(LocalSite site) {
   switch (site) {
   case LocalSite::Civic: return 5.3f;
   case LocalSite::Fort: return 5.0f;
+  case LocalSite::Castle: return 6.4f;
+  case LocalSite::Garrison: return 4.4f;
+  case LocalSite::BanditCamp: return 3.8f;
   case LocalSite::Farm: return 4.7f;
   case LocalSite::Pasture: return 5.4f;
   case LocalSite::HuntingCamp: return 3.2f;
@@ -112,7 +115,9 @@ float preferredSize(LocalSite site) {
   case LocalSite::Windmill: return 3.2f;
   case LocalSite::Well: return 1.65f;
   case LocalSite::Bridge:
-  case LocalSite::Ford: return 0.f;
+  case LocalSite::Ford:
+  case LocalSite::CityWall:
+  case LocalSite::CityGate: return 0.f;
   }
   return 3.f;
 }
@@ -162,6 +167,63 @@ void drawSite(const Plan& plan, LocalSite site, std::uint32_t seed) {
     }
     plan.roof({-0.27f, -0.30f}, {0.27f, 0.22f}, slate);
     break;
+  case LocalSite::Castle: {
+    constexpr sf::Color wall(149, 144, 129);
+    constexpr sf::Color cap(196, 187, 165);
+    constexpr sf::Color foundation(79, 74, 65);
+    plan.rect(ground, {-0.68f, -0.65f}, {0.68f, 0.63f}, paving);
+    for (float x : {-0.67f, 0.58f}) {
+      plan.rect(buildings, {x, -0.61f}, {x + 0.09f, 0.62f}, wall);
+    }
+    plan.rect(buildings, {-0.65f, -0.64f}, {0.65f, -0.55f}, wall);
+    plan.rect(buildings, {-0.65f, 0.55f}, {-0.15f, 0.64f}, wall);
+    plan.rect(buildings, {0.15f, 0.55f}, {0.65f, 0.64f}, wall);
+    for (float x : {-0.61f, 0.61f}) {
+      for (float y : {-0.59f, 0.59f}) {
+        plan.disc({x + 0.035f, y + 0.038f}, 0.148f, foundation);
+        plan.disc({x, y}, 0.15f, cap);
+        plan.disc({x, y}, 0.101f, slate);
+      }
+    }
+    for (float x : {-0.17f, 0.17f}) {
+      plan.rect(buildings, {x - 0.039f, 0.49f}, {x + 0.039f, 0.67f}, cap);
+    }
+    plan.rect(buildings, {-0.34f, -0.40f}, {0.34f, 0.12f}, cap);
+    plan.roof({-0.28f, -0.34f}, {0.25f, 0.055f}, slate);
+    plan.rect(ground, {-0.12f, 0.08f}, {0.12f, 0.73f}, sf::Color(179, 152, 114, 237));
+    plan.roof({0.36f, 0.13f}, {0.53f, 0.37f}, tile);
+    break;
+  }
+  case LocalSite::Garrison: {
+    constexpr sf::Color palisade(110, 81, 57, 245);
+    plan.rect(ground, {-0.70f, -0.60f}, {0.70f, 0.65f}, sf::Color(145, 131, 98, 210));
+    plan.rect(buildings, {-0.70f, -0.61f}, {0.70f, -0.56f}, palisade);
+    for (float x : {-0.70f, 0.65f}) plan.rect(buildings, {x, -0.59f}, {x + 0.05f, 0.61f}, palisade);
+    plan.rect(buildings, {-0.70f, 0.59f}, {-0.15f, 0.64f}, palisade);
+    plan.rect(buildings, {0.15f, 0.59f}, {0.70f, 0.64f}, palisade);
+    plan.roof({-0.53f, -0.46f}, {-0.18f, 0.36f}, tile);
+    plan.roof({0.18f, -0.46f}, {0.53f, 0.23f}, tile);
+    plan.roof({0.39f, 0.31f}, {0.57f, 0.49f}, slate);
+    plan.disc({0.03f, -0.36f}, 0.075f, stone);
+    break;
+  }
+  case LocalSite::BanditCamp: {
+    const std::array clearing{Point{-0.57f, -0.35f}, Point{-0.19f, -0.64f}, Point{0.56f, -0.44f},
+                              Point{0.67f, 0.25f}, Point{0.16f, 0.58f}, Point{-0.60f, 0.34f}};
+    plan.polygon(ground, clearing, sf::Color(101, 90, 62, 157));
+    for (std::size_t i = 0; i < 3; ++i) {
+      constexpr std::array origins{Point{-0.33f, -0.12f}, Point{0.02f, -0.34f}, Point{0.39f, 0.13f}};
+      const auto p = origins[i];
+      const Plan tent{plan.mesh, plan.at(p), plan.along.rotatedBy(sf::degrees(-35.f + 31.f * i)), plan.scale};
+      const std::array cover{Point{-0.17f, 0.12f}, Point{0.015f, -0.22f}, Point{0.19f, 0.13f}};
+      tent.polygon(buildings, cover, (i + seed) % 2 ? sf::Color(142, 128, 98) : sf::Color(107, 120, 83));
+      tent.polygon(buildings, std::array{cover[0], cover[1], Point{0.015f, 0.125f}}, sf::Color(99, 91, 67));
+    }
+    plan.disc({0.f, 0.19f}, 0.104f, stone);
+    plan.disc({0.f, 0.19f}, 0.052f, sf::Color(217, 113, 56));
+    plan.rect(buildings, {-0.41f, 0.29f}, {-0.21f, 0.41f}, wood);
+    break;
+  }
   case LocalSite::Farm:
     for (float x : {-0.73f, -0.47f, -0.21f}) {
       plan.rect(ground, {x, -0.62f}, {x + 0.21f, 0.63f}, sf::Color(179, 146, 70, 207));
@@ -286,7 +348,9 @@ void drawSite(const Plan& plan, LocalSite site, std::uint32_t seed) {
     plan.disc({}, 0.09f, slate);
     break;
   case LocalSite::Bridge:
-  case LocalSite::Ford: break;
+  case LocalSite::Ford:
+  case LocalSite::CityWall:
+  case LocalSite::CityGate: break;
   }
 }
 
@@ -436,7 +500,8 @@ std::optional<SitePlot> appendSiteLayout(LocalDetailMesh& mesh, const LocalCellI
                                          const std::vector<LocalSegment>& waterways,
                                          const std::vector<SitePlot>& occupied,
                                          const RiverGeometry* rivers) {
-  if (cell.boundary.size() < 3 || isRiverCrossing(site)) return std::nullopt;
+  if (cell.boundary.size() < 3 || isRiverCrossing(site) ||
+      site == LocalSite::CityWall || site == LocalSite::CityGate) return std::nullopt;
   if (site == LocalSite::Mill) return appendWatermill(mesh, cell, streets, waterways, occupied, rivers);
   Point axis{1.f, 0.f};
   if (!cell.roadCrossings.empty()) {
@@ -481,10 +546,18 @@ std::optional<SitePlot> appendSiteLayout(LocalDetailMesh& mesh, const LocalCellI
       candidate - (axis + across * side) * offset, cell.center};
     for (const auto position : positions) {
       if (!fits(cell, position, radius)) continue;
-      const auto towardAccess = unit(cell.center - position);
+      const bool fortified = site == LocalSite::Castle || site == LocalSite::Garrison;
+      Point access = cell.center;
+      if (fortified && !streets.empty()) {
+        const auto street = std::min_element(streets.begin(), streets.end(), [&](const auto& a, const auto& b) {
+          return distanceSquared(position, a) < distanceSquared(position, b);
+        });
+        access = project(position, *street);
+      }
+      const auto towardAccess = unit(access - position);
       Point plotAxis = axis;
       if (site == LocalSite::Pasture) plotAxis = {-towardAccess.y, towardAccess.x};
-      if (site == LocalSite::Mine) plotAxis = {towardAccess.y, -towardAccess.x};
+      if (site == LocalSite::Mine || fortified) plotAxis = {towardAccess.y, -towardAccess.x};
       if (rivers) {
         const auto frontage = plotAxis * (scale * 0.81f);
         const auto depth = Point{-plotAxis.y, plotAxis.x} * (scale * 0.76f);
@@ -512,14 +585,15 @@ std::optional<SitePlot> appendSiteLayout(LocalDetailMesh& mesh, const LocalCellI
           distance = candidateDistance;
         }
       }
-      const auto access = cell.center;
       const bool ruralAccess = site == LocalSite::Farm || site == LocalSite::Inn || site == LocalSite::Windmill ||
                                site == LocalSite::Mine || site == LocalSite::Pasture || site == LocalSite::HuntingCamp;
-      if (feeder && ruralAccess && crossesWater(access, position, waterways)) continue;
+      if (((feeder && ruralAccess) || fortified) && crossesWater(access, position, waterways)) continue;
       const Plan plot{mesh, position, plotAxis, scale};
       drawSite(plot, site, cell.seed);
-      if (site != LocalSite::Well && ((feeder && !cell.townPlan) || (shore && (feeder || cell.landing)))) {
+      if (site != LocalSite::Well && site != LocalSite::BanditCamp &&
+          ((feeder && !cell.townPlan) || (fortified && !streets.empty()) || (shore && (feeder || cell.landing)))) {
         auto entrance = position + towardAccess * (radius * 0.48f);
+        if (fortified) entrance = plot.at({0.f, 0.64f});
         if (site == LocalSite::Pasture) entrance = plot.at({0.f, -0.58f});
         if (site == LocalSite::Mine) entrance = plot.at({-0.17f, 0.54f});
         const unsigned traffic = feeder ? feeder->traffic : 0;

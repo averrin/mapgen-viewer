@@ -176,6 +176,29 @@ bool WaterFootprint::intersects(Point a, Point b) const {
   return false;
 }
 
+bool WaterFootprint::covers(Point a, Point b) const {
+  const std::array points{a, b};
+  std::vector<std::pair<float, float>> intervals;
+  for (const auto i : nearby(boundsOf(points.begin(), points.end()))) {
+    const auto& face = faces[i];
+    for (std::size_t j = 0; j < face.boundary.size(); ++j) {
+      const auto k = (j + 1) % face.boundary.size();
+      if (auto hit = clipSegment(a, b, {face.center, face.boundary[j], face.boundary[k]})) {
+        intervals.push_back(*hit);
+      }
+    }
+  }
+  std::sort(intervals.begin(), intervals.end());
+  float reached = 0.f;
+  const float gap = 0.001f / std::max((b - a).length(), 1.f);
+  for (const auto& [first, last] : intervals) {
+    if (first > reached + gap) break;
+    reached = std::max(last, reached);
+    if (reached >= 1.f - gap) return true;
+  }
+  return false;
+}
+
 void WaterFootprint::clip(std::vector<sf::Vertex>& vertices) const {
   std::vector<sf::Vertex> clipped;
   clipped.reserve(vertices.size());
@@ -651,6 +674,8 @@ RiverRoadPlan RiverGeometry::planRoads(const std::vector<RiverRoad>& roads,
     if (roads[i].path.size() < 2) continue;
     plan.paths[i] = stayOnBank(roads[i].path, width);
     if (auto parallel = followBank(pathFor(i), width)) plan.paths[i] = std::move(parallel);
+    auto clean = pathFor(i);
+    if (eraseRoadLoops(clean)) plan.paths[i] = std::move(clean);
     const auto& path = pathFor(i);
     distances[i] = pathDistances(path);
     const auto runs = wetRuns(path, distances[i]);
@@ -900,7 +925,26 @@ RiverRoadPlan RiverGeometry::planRoads(const std::vector<RiverRoad>& roads,
     while (past < source.size()) joinPath(path, source[past++]);
     plan.paths[i] = std::move(path);
   }
-  if (std::any_of(blocked.begin(), blocked.end(), [](bool failed) { return failed; })) {
+  for (auto& result : plan.paths) {
+    if (!result || result->size() < 3) continue;
+    auto& path = *result;
+    eraseRoadLoops(path);
+    // Trim short reversals where an approach rejoins the old road on dry ground.
+    for (std::size_t i = 1; i + 1 < path.size();) {
+      const auto into = path[i] - path[i - 1];
+      const auto out = path[i + 1] - path[i];
+      if (into.dot(out) < -0.5f * into.length() * out.length() &&
+          std::min(into.lengthSquared(), out.lengthSquared()) < 36.f &&
+          drySegment(path[i - 1], path[i]) && drySegment(path[i], path[i + 1]) &&
+          drySegment(path[i - 1], path[i + 1])) {
+        path.erase(path.begin() + i);
+        i = std::max<std::size_t>(1, i - 1);
+      } else {
+        ++i;
+      }
+    }
+  }
+  if (!plan.crossings.empty()) {
     const auto used = [&](const RiverCrossing& bridge) {
       const auto& span = bridge.span.path;
       return std::any_of(plan.paths.begin(), plan.paths.end(), [&](const auto& road) {

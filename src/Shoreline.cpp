@@ -5,33 +5,36 @@
 #include <limits>
 #include <set>
 
+#include <Edge.h>
+#include "mapgen/Region.hpp"
+
 namespace {
-using Point = sf::Vector2f;
+using ShorePoint = sf::Vector2f;
 using Key = std::pair<float, float>;
-using Edge = std::pair<Key, Key>;
+using ShoreEdgeKey = std::pair<Key, Key>;
 using Bucket = std::pair<int, int>;
 constexpr float gridSize = 24.f;
 constexpr float depthRange = 14.f;
 constexpr float mouthBlend = 4.5f;
 constexpr sf::Color lakeShallows(77, 116, 121);
 
-Key key(Point point) { return {point.x, point.y}; }
+Key key(ShorePoint point) { return {point.x, point.y}; }
 
-Edge edgeKey(Point a, Point b) {
+ShoreEdgeKey edgeKey(ShorePoint a, ShorePoint b) {
   const auto first = key(a);
   const auto second = key(b);
   return std::minmax(first, second);
 }
 
 template<typename Visit>
-void bucketsNear(Point low, Point high, Visit visit) {
+void bucketsNear(ShorePoint low, ShorePoint high, Visit visit) {
   const auto bucket = [](float x) { return static_cast<int>(std::floor(x / gridSize)); };
   for (int x = bucket(low.x); x <= bucket(high.x); ++x) {
     for (int y = bucket(low.y); y <= bucket(high.y); ++y) visit(Bucket{x, y});
   }
 }
 
-float lineDistance(Point point, Point a, Point b) {
+float lineDistance(ShorePoint point, ShorePoint a, ShorePoint b) {
   const auto line = b - a;
   if (line.lengthSquared() < 0.0001f) return (point - a).length();
   const auto t = std::clamp((point - a).dot(line) / line.lengthSquared(), 0.f, 1.f);
@@ -82,9 +85,9 @@ void shadeFace(std::vector<sf::Vertex>& out, const ShoreCell& cell, ColorAt colo
 
 Shoreline::Shoreline(std::vector<ShoreCell> source)
     : cells(std::move(source)), shoreEdges(cells.size()), footprint(std::make_shared<WaterFootprint>()) {
-  std::map<Edge, std::size_t> owners;
-  std::map<Edge, std::vector<Point>> curves;
-  std::set<Edge> lakeCurves;
+  std::map<ShoreEdgeKey, std::size_t> owners;
+  std::map<ShoreEdgeKey, std::vector<ShorePoint>> curves;
+  std::set<ShoreEdgeKey> lakeCurves;
   for (std::size_t cell = 0; cell < cells.size(); ++cell) {
     const auto& boundary = cells[cell].boundary;
     for (std::size_t i = 0; i < boundary.size(); ++i) {
@@ -97,11 +100,11 @@ Shoreline::Shoreline(std::vector<ShoreCell> source)
       const auto& other = cells[owner->second];
       if ((other.surface == Surface::Land) == (cells[cell].surface == Surface::Land)) continue;
       if (other.surface == Surface::Lake || cells[cell].surface == Surface::Lake) lakeCurves.insert(edge);
-      const Point first{edge.first.first, edge.first.second};
-      const Point last{edge.second.first, edge.second.second};
+      const ShorePoint first{edge.first.first, edge.first.second};
+      const ShorePoint last{edge.second.first, edge.second.second};
       const auto along = last - first;
       const float length = along.length();
-      const auto normal = Point{-along.y, along.x} / length;
+      const auto normal = ShorePoint{-along.y, along.x} / length;
       const float space = std::min(std::abs(normal.dot(other.center - first)),
                                    std::abs(normal.dot(cells[cell].center - first)));
       const float amplitude = std::min({1.45f, length * 0.12f, space * 0.18f});
@@ -125,19 +128,19 @@ Shoreline::Shoreline(std::vector<ShoreCell> source)
     for (std::size_t i = 1; i < curve.size(); ++i) {
       const auto a = curve[i - 1];
       const auto b = curve[i];
-      const Point low{std::min(a.x, b.x) - depthRange, std::min(a.y, b.y) - depthRange};
-      const Point high{std::max(a.x, b.x) + depthRange, std::max(a.y, b.y) + depthRange};
+      const ShorePoint low{std::min(a.x, b.x) - depthRange, std::min(a.y, b.y) - depthRange};
+      const ShorePoint high{std::max(a.x, b.x) + depthRange, std::max(a.y, b.y) + depthRange};
       bucketsNear(low, high, [&](Bucket bucket) { index[bucket].push_back(segments.size()); });
       segments.emplace_back(a, b);
       if (lakeCurves.count(entry.first)) {
-        const Point lakeLow{std::min(a.x, b.x) - mouthBlend, std::min(a.y, b.y) - mouthBlend};
-        const Point lakeHigh{std::max(a.x, b.x) + mouthBlend, std::max(a.y, b.y) + mouthBlend};
+        const ShorePoint lakeLow{std::min(a.x, b.x) - mouthBlend, std::min(a.y, b.y) - mouthBlend};
+        const ShorePoint lakeHigh{std::max(a.x, b.x) + mouthBlend, std::max(a.y, b.y) + mouthBlend};
         bucketsNear(lakeLow, lakeHigh, [&](Bucket bucket) { lakeIndex[bucket].push_back(lakeEdges.size()); });
         lakeEdges.emplace_back(a, b);
       }
     }
   }
-  const auto distance = [&](Point point) {
+  const auto distance = [&](ShorePoint point) {
     const Bucket bucket{static_cast<int>(std::floor(point.x / gridSize)),
                         static_cast<int>(std::floor(point.y / gridSize))};
     float best = depthRange;
@@ -153,7 +156,7 @@ Shoreline::Shoreline(std::vector<ShoreCell> source)
 
   for (std::size_t cellIndex = 0; cellIndex < cells.size(); ++cellIndex) {
     auto& cell = cells[cellIndex];
-    std::vector<Point> boundary;
+    std::vector<ShorePoint> boundary;
     for (std::size_t i = 0; i < cell.boundary.size(); ++i) {
       const auto a = cell.boundary[i];
       const auto b = cell.boundary[(i + 1) % cell.boundary.size()];
@@ -168,22 +171,22 @@ Shoreline::Shoreline(std::vector<ShoreCell> source)
     }
     cell.boundary = std::move(boundary);
     if (cell.surface != Surface::Land) footprint->addFace(cell.center, cell.boundary);
-    const bool nearShore = std::any_of(cell.boundary.begin(), cell.boundary.end(), [&](Point point) {
+    const bool nearShore = std::any_of(cell.boundary.begin(), cell.boundary.end(), [&](ShorePoint point) {
       return distance(point) < 9.f;
     });
     if (cell.surface == Surface::Lake) {
-      shadeFace(lakeMesh, cell, [&](Point point) {
+      shadeFace(lakeMesh, cell, [&](ShorePoint point) {
         const float ripple = 0.12f * std::sin(point.x * 0.19f + point.y * 0.11f);
         const float depth = smooth(distance(point) / depthRange);
         return mix(lakeShallows, {43, 73, 94}, std::clamp(depth + ripple * depth, 0.f, 1.f));
       });
     } else if (nearShore && cell.surface == Surface::Sea) {
-      shadeFace(shelfMesh, cell, [&](Point point) {
+      shadeFace(shelfMesh, cell, [&](ShorePoint point) {
         const float shelf = 1.f - smooth(distance(point) / 8.5f);
         return sf::Color(73, 116, 123, static_cast<std::uint8_t>(191.f * shelf));
       });
     } else if (nearShore) {
-      shadeFace(bankMesh, cell, [&](Point point) {
+      shadeFace(bankMesh, cell, [&](ShorePoint point) {
         const float bank = 1.f - smooth(distance(point) / 4.1f);
         return sf::Color(126, 128, 93, static_cast<std::uint8_t>(92.f * bank));
       });
@@ -204,4 +207,74 @@ void Shoreline::blendLakeMouths(std::vector<sf::Vertex>& rivers) const {
     }
     vertex.color = mix(vertex.color, lakeShallows, 1.f - smooth(distance / mouthBlend));
   }
+}
+
+std::optional<sf::Vector2f> sharedEdgeCrossing(const Region& first, const Region& second) {
+  if (!first.cell || !second.cell) return std::nullopt;
+  for (const auto* half : first.cell->halfEdges) {
+    const auto* edge = half->edge;
+    if (!edge || !edge->lSite || !edge->rSite || !edge->vertA || !edge->vertB) continue;
+    const auto* other = edge->lSite == half->site ? edge->rSite : edge->lSite;
+    if (other->cell != second.cell) continue;
+    const auto delta = *edge->vertB - *edge->vertA;
+    if (delta.lengthSquared() <= 0.000001) continue;
+    const auto middle = (*first.site + *second.site) / 2.0;
+    const auto fraction = std::clamp((middle - *edge->vertA).dot(delta) / delta.lengthSquared(), 0.12, 0.88);
+    return sf::Vector2f(*edge->vertA + delta * fraction);
+  }
+  return std::nullopt;
+}
+
+namespace {
+bool openSea(const Region& region) {
+  return region.megaCluster && !region.megaCluster->isLand && region.biom != biom::LAKE;
+}
+
+std::optional<ShorePoint> offshore(const Region& harbor, const Region& fishingGround, const WaterFootprint& water) {
+  const auto crossing = sharedEdgeCrossing(harbor, fishingGround);
+  if (!crossing) return std::nullopt;
+  const ShorePoint center(*fishingGround.site);
+  for (const auto amount : {0.24f, 0.44f, 0.68f}) {
+    const auto launch = *crossing + (center - *crossing) * amount;
+    if (water.covers(launch, center)) return launch;
+  }
+  return std::nullopt;
+}
+}
+
+RoadCenterline shippingPath(const std::vector<Region*>& regions, const WaterFootprint& water) {
+  if (regions.size() < 3 || !std::all_of(regions.begin() + 1, regions.end() - 1,
+      [](const Region* r) { return openSea(*r); })) return {};
+  const auto launch = offshore(*regions.front(), *regions[1], water);
+  const auto destination = offshore(*regions.back(), *regions[regions.size() - 2], water);
+  if (!launch || !destination) return {};
+
+  RoadCenterline path{*launch, ShorePoint(*regions[1]->site)};
+  const auto append = [&](ShorePoint next) {
+    if (!water.covers(path.back(), next)) return false;
+    path.push_back(next);
+    return true;
+  };
+  for (std::size_t i = 2; i + 1 < regions.size(); ++i) {
+    const auto seam = sharedEdgeCrossing(*regions[i - 1], *regions[i]);
+    if (!seam || !append(*seam) || !append(ShorePoint(*regions[i]->site))) return {};
+  }
+  return append(*destination) ? path : RoadCenterline{};
+}
+
+RoadCenterline fishingPath(const Region& harbor, const WaterFootprint& water) {
+  RoadCenterline path;
+  float best = 0.f;
+  for (const auto* ground : harbor.neighbors) {
+    if (ground->biom != biom::LAKE && !openSea(*ground)) continue;
+    const auto launch = offshore(harbor, *ground, water);
+    if (!launch) continue;
+    const ShorePoint center(*ground->site);
+    const auto distance = (center - *launch).lengthSquared();
+    if (distance > best && distance >= 4.f) {
+      path = {*launch, center};
+      best = distance;
+    }
+  }
+  return path;
 }

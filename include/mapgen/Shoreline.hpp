@@ -3,12 +3,17 @@
 #include "mapgen/RiverGeometry.hpp"
 
 enum class Surface { Land, Lake, Sea };
+class Region;
 
 struct ShoreCell {
   sf::Vector2f center;
   std::vector<sf::Vector2f> boundary;
   Surface surface;
 };
+
+std::optional<sf::Vector2f> sharedEdgeCrossing(const Region& first, const Region& second);
+RoadCenterline shippingPath(const std::vector<Region*>& regions, const WaterFootprint& water);
+RoadCenterline fishingPath(const Region& harbor, const WaterFootprint& water);
 
 class Shoreline {
 public:

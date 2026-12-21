@@ -83,6 +83,9 @@ uses one street plan across its urban cells. Large cities add secondary streets,
 civic squares, markets, and denser street fronts. Ports and fishing villages
 build piers along the shore, and forts, mines, farms, inns, caves, and lighthouses
 have their own layouts. Slopes and waterways shape the street network.
+Capitals and fortified settlements have castles and garrisons. Walls surround
+major towns, with gates on their roads and openings where water meets the
+perimeter. Wooded routes away from fortifications can hide bandit camps.
 At close zoom, short tracks join rural buildings to the road network.
 Watermills sit directly against accessible riverbanks, and windmills serve
 farms and roads in open country. Rich deposits near roads have small mines.

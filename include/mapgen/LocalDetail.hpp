@@ -9,7 +9,8 @@
 #include "mapgen/RiverGeometry.hpp"
 
 enum class LocalLandUse { Countryside, Town };
-enum class LocalSite { Civic, Port, Fishing, Market, Mine, Farm, Inn, Fort, Lighthouse, Cave, Mill, Bridge, Well, Windmill, Ford, Pasture, HuntingCamp };
+enum class LocalSite { Civic, Port, Fishing, Market, Mine, Farm, Inn, Fort, Lighthouse, Cave, Mill, Bridge, Well, Windmill, Ford, Pasture, HuntingCamp, Castle, CityWall, CityGate,
+                       Garrison, BanditCamp };
 enum class VegetationCover { None, Sparse, Meadow, Woodland, Rainforest };
 
 struct LocalFeature {
@@ -48,6 +49,12 @@ struct LocalCellInput {
   float minerals = 0.f;
   float pasture = 0.f;
   float game = 0.f;
+  bool nearFortification = false;
+};
+
+struct RoadClearance {
+  LocalSegment segment;
+  float radius;
 };
 
 struct LocalDetailMesh {

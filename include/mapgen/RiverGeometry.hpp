@@ -13,6 +13,7 @@ public:
   void addFace(sf::Vector2f center, const std::vector<sf::Vector2f>& boundary);
   bool contains(sf::Vector2f point) const;
   bool intersects(sf::Vector2f a, sf::Vector2f b) const;
+  bool covers(sf::Vector2f a, sf::Vector2f b) const;
   void clip(std::vector<sf::Vertex>& vertices) const;
 
 private:
