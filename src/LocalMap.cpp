@@ -182,6 +182,8 @@ struct LocalMap::Cache {
       for (const auto point : region->getPoints()) includeBounds(tile.bounds, sf::Vector2f(*point));
     }
 
+    const auto fallback = map.transportDemand.empty() ? TransportDemand::countRoutes(map) : TransportDemand{};
+    const auto& demand = map.transportDemand.empty() ? fallback : map.transportDemand;
     for (const auto& entry : map.roadMap) {
       const auto* road = entry.second;
       if (!road) continue;
@@ -195,24 +197,15 @@ struct LocalMap::Cache {
         const auto id = crossingId(anchors.at(first), anchors.at(second));
         if (crossings.count(id)) continue;
         if (const auto point = localRoadCrossing(*first, *second)) {
-          const RoadCrossing crossing{id, *point};
+          const RoadCrossing crossing{id, *point, demand.edgeLoad(*first, *second)};
           crossings.emplace(id, crossing);
           approaches[first].push_back(crossing);
           approaches[second].push_back(crossing);
         }
       }
     }
-    for (const auto* road : map.roads) {
-      if (!road) continue;
-      for (std::size_t i = 1; i < road->regions.size(); ++i) {
-        const auto id = crossingId(anchors.at(road->regions[i - 1]), anchors.at(road->regions[i]));
-        const auto found = crossings.find(id);
-        if (found != crossings.end()) ++found->second.traffic;
-      }
-    }
     for (auto& entry : approaches) {
       auto& roads = entry.second;
-      for (auto& road : roads) road.traffic = crossings.at(road.id).traffic;
       std::sort(roads.begin(), roads.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
     }
   }

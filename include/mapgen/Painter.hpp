@@ -10,6 +10,7 @@
 #include "mapgen/LocalMap.hpp"
 #include "mapgen/MapCamera.hpp"
 #include "mapgen/MapDensity.hpp"
+#include "mapgen/TransportDemand.hpp"
 #include "mapgen/utils.hpp"
 
 #include "SelbaWard/SelbaWard/Spline.hpp"
@@ -89,9 +90,7 @@ private:
   struct TravelTrip {
     std::pair<std::size_t, std::size_t> ends;
     std::shared_ptr<const TravelPath> path;
-    float distance;
-    float traffic;
-    float demand;
+    TripDemand demand;
     std::uint32_t seed;
   };
 

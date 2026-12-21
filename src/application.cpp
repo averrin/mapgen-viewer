@@ -510,7 +510,8 @@ void Application::drawInfo() {
     focusInspector = false;
   }
   const auto* localFeature = painter->zoom() >= 4.f && feature ? &*feature : nullptr;
-  infoWindow->draw(currentRegion, detail, inspectedRegions, province, localFeature);
+  const auto routeDemand = currentRegion ? mapgen->map->transportDemand.regionLoad(*currentRegion) : 0u;
+  infoWindow->draw(currentRegion, detail, inspectedRegions, province, localFeature, routeDemand);
   if (!currentRegion) return;
 
   painter->drawInspection(*currentRegion);

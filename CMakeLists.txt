@@ -32,7 +32,7 @@ find_package(Git REQUIRED)
 set(engine_dir "${PROJECT_BINARY_DIR}/libmapgen-source")
 file(COPY include/libmapgen/include include/libmapgen/src DESTINATION "${engine_dir}")
 file(REAL_PATH "${PROJECT_BINARY_DIR}" engine_parent_dir)
-foreach(patch IN ITEMS libmapgen-sfml3 libmapgen-progress libmapgen-states libmapgen-urban libmapgen-settlements libmapgen-relief)
+foreach(patch IN ITEMS libmapgen-sfml3 libmapgen-progress libmapgen-states libmapgen-urban libmapgen-settlements libmapgen-relief libmapgen-transport)
   set(engine_patch "${PROJECT_BINARY_DIR}/${patch}.patch")
   configure_file("cmake/${patch}.patch" "${engine_patch}" COPYONLY)
   execute_process(
@@ -52,6 +52,7 @@ file(GLOB engine_sources "${engine_dir}/src/*.cpp")
 list(REMOVE_ITEM engine_sources "${engine_dir}/src/GeneratorFacade.cpp")
 add_library(libmapgen STATIC
   src/Settlements.cpp
+  src/TransportDemand.cpp
   ${engine_sources}
   "${engine_dir}/include/noiseutils.cpp"
   "${engine_dir}/include/micropather.cpp"

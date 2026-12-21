@@ -172,6 +172,10 @@ void rebuildUrbanFootprints(Map& map) {
 }
 
 void foundRoadsideSettlements(Map& map, std::mt19937& random) {
+  const auto trafficAt = [&](const Region& region) {
+    return map.transportDemand.empty() ? static_cast<unsigned>(std::max(0, region.traffic))
+                                      : map.transportDemand.regionLoad(region);
+  };
   std::vector<RoadCell> roads;
   std::unordered_map<const Region*, std::size_t> index;
   for (auto* region : map.regions) {
@@ -217,7 +221,7 @@ void foundRoadsideSettlements(Map& map, std::mt19937& random) {
       if (node.region->location || node.region->urbanCity || !std::isfinite(node.fromStop) ||
           node.fromStop < 5.5 * cellWidth) continue;
       const double score = std::min(node.fromStop / cellWidth, 22.0) +
-                           std::log1p(std::max(0, node.region->traffic)) +
+                           std::log1p(trafficAt(*node.region)) +
                            (node.neighbors.size() > 2 ? 3.0 : 0.0);
       if (score > bestScore) {
         best = route;
@@ -234,7 +238,7 @@ void foundRoadsideSettlements(Map& map, std::mt19937& random) {
   std::unordered_map<const Region*, double> roadAccess;
   for (const auto route : routes) {
     const auto& road = roads[route];
-    const double access = std::min(1.0, std::log1p(std::max(0, road.region->traffic)) / 5.0);
+    const double access = std::min(1.0, std::log1p(trafficAt(*road.region)) / 5.0);
     for (const auto* neighbor : road.region->neighbors) {
       if (neighbor->state == road.region->state) {
         auto& value = roadAccess[neighbor];

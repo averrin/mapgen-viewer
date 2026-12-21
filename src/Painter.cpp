@@ -321,6 +321,10 @@ std::uint8_t channel(float value) {
     std::vector<const Region*> nodes;
     std::vector<RoadEdge> edges;
     std::vector<const Road*> visibleRoutes;
+    const auto& map = *mapgen->map;
+    const bool modeled = !map.transportDemand.empty();
+    const auto fallback = modeled ? TransportDemand{} : TransportDemand::countRoutes(map);
+    const auto& transport = modeled ? map.transportDemand : fallback;
     const auto addNode = [&](const Region* region) {
       const auto [entry, inserted] = nodeIndex.try_emplace(region, nodes.size());
       if (inserted) {
@@ -333,7 +337,7 @@ std::uint8_t channel(float value) {
     const auto major = [](const City* city) {
       return city && (city->isCapital || city->type == PORT);
     };
-    for (const auto& entry : mapgen->map->roadMap) {
+    for (const auto& entry : map.roadMap) {
       const auto* route = entry.second;
       if (!route || route->regions.size() < 2 || (!showSeaRoutes && route->seaPath)) continue;
       const auto& regions = route->regions;
@@ -346,20 +350,7 @@ std::uint8_t channel(float value) {
         const auto next = addNode(regions[i]);
         const auto key = edgeKey(previous, next);
         if (edgeIndex.try_emplace(key, edges.size()).second) {
-          edges.push_back({key.first, key.second, 0});
-        }
-        previous = next;
-      }
-    }
-
-    // Count complete simulated paths for the edges that are visible at this detail level.
-    for (const auto* route : mapgen->map->roads) {
-      auto previous = nodeIndex.end();
-      for (const auto* region : route->regions) {
-        const auto next = nodeIndex.find(region);
-        if (previous != nodeIndex.end() && next != nodeIndex.end()) {
-          const auto edge = edgeIndex.find(edgeKey(previous->second, next->second));
-          if (edge != edgeIndex.end()) ++edges[edge->second].traffic;
+          edges.push_back({key.first, key.second, transport.edgeLoad(*nodes[key.first], *nodes[key.second])});
         }
         previous = next;
       }
@@ -464,6 +455,8 @@ std::uint8_t channel(float value) {
       const auto* last = regions.back();
       if (route->seaPath || !first->city || !last->city || first == last ||
           !std::all_of(regions.begin(), regions.end(), dryLand)) continue;
+      auto demand = transport.between(*first, *last);
+      if (modeled && demand.total() == 0.f) continue;
 
       std::vector<sf::Vector2f> path{graph.nodes()[nodeIndex.at(first)].position};
       const auto append = [&](std::size_t segment, bool forward) {
@@ -475,15 +468,13 @@ std::uint8_t channel(float value) {
       };
       bool connected = true;
       float traffic = 0.f;
-      float distance = 0.f;
       auto previous = nodeIndex.at(first);
       for (std::size_t i = 1; i < regions.size(); ++i) {
         const auto next = nodeIndex.at(regions[i]);
         const auto key = edgeKey(previous, next);
         const auto index = edgeIndex.at(key);
         const auto& segment = segments[index];
-        traffic += edges[index].traffic;
-        distance += (*regions[i]->site - *regions[i - 1]->site).length();
+        if (!modeled) traffic += edges[index].traffic;
         if (previous == key.first) {
           connected = append(segment.first, true) && (!segment.second || append(*segment.second, true));
         } else {
@@ -498,16 +489,18 @@ std::uint8_t channel(float value) {
       if (to < from) std::reverse(path.begin(), path.end());
       const auto journey = std::make_shared<TravelPath>(path);
       if (journey->length() < 18.f) continue;
-      traffic /= static_cast<float>(regions.size() - 1);
-      const auto demand = std::log1p(traffic) * std::clamp(distance / 120.f, 0.45f, 2.f);
+      if (!modeled) {
+        const auto average = traffic / static_cast<float>(regions.size() - 1);
+        demand = {0.6f + average * 0.18f, 0.2f + average * 0.10f};
+      }
       const auto a = trafficSeed(sf::Vector2f(*first->site));
       const auto b = trafficSeed(sf::Vector2f(*last->site));
       const auto seed = to < from ? b ^ (a * 2246822519u) : a ^ (b * 2246822519u);
-      travelTrips.push_back({edgeKey(nodeIndex.at(first), nodeIndex.at(last)), journey, distance, traffic, demand, seed});
+      travelTrips.push_back({edgeKey(nodeIndex.at(first), nodeIndex.at(last)), journey, demand, seed});
     }
 
     std::sort(travelTrips.begin(), travelTrips.end(), [](const TravelTrip& a, const TravelTrip& b) {
-      return std::tie(a.demand, a.seed) > std::tie(b.demand, b.seed);
+      return std::pair{a.demand.total(), a.seed} > std::pair{b.demand.total(), b.seed};
     });
     std::set<EdgeKey> served;
     travelTrips.erase(std::remove_if(travelTrips.begin(), travelTrips.end(), [&](const TravelTrip& trip) {
@@ -527,21 +520,28 @@ std::uint8_t channel(float value) {
     travelers.reserve(budget * 2);
     // Give each eligible route a departure before adding more on the busy ones.
     const auto populate = [&](bool pedestrians) {
+      std::vector<const TravelTrip*> trips;
+      for (const auto& trip : travelTrips) trips.push_back(&trip);
+      const auto volume = [pedestrians](const TravelTrip& trip) {
+        return pedestrians ? trip.demand.passengers : trip.demand.freight + 0.25f * trip.demand.passengers;
+      };
+      std::stable_sort(trips.begin(), trips.end(), [&](const auto* a, const auto* b) {
+        return volume(*a) > volume(*b);
+      });
       std::vector<unsigned> departures(travelNodeCount);
       const auto limit = travelers.size() + budget;
       for (unsigned ordinal = 0; ordinal < routeLimit; ++ordinal) {
-        for (const auto& trip : travelTrips) {
+        for (const auto* item : trips) {
+          const auto& trip = *item;
           if (travelers.size() == limit) return;
           const auto [first, last] = trip.ends;
           if (departures[first] >= townLimit || departures[last] >= townLimit) continue;
-          const auto traffic = std::log2(1.f + trip.traffic);
-          const auto slots = pedestrians ? 2.f + traffic / 1.8f :
-                             1.f + traffic / 1.7f + std::min(trip.distance / 190.f, 2.f);
-          if (ordinal + 1 > slots * trafficScale ||
-              (!pedestrians && trip.distance < 65.f && trip.traffic < 8.f)) continue;
+          const auto slots = 2.f * std::sqrt(volume(trip));
+          if (ordinal + 1 > slots * trafficScale) continue;
           const auto seed = trip.seed + ordinal * 0x9e3779b9u + (pedestrians ? 0x85ebca6bu : 0u);
+          const float freightShare = trip.demand.freight / trip.demand.total();
           const auto kind = pedestrians ? TravelKind::Pedestrian :
-                            trip.distance >= 75.f && trip.traffic >= 7.f && seed % 4 != 0 ?
+                            seed % 100u < freightShare * 100.f ?
                             TravelKind::Caravan : TravelKind::Courier;
           travelers.emplace_back(trip.path, kind, seed);
           ++departures[first];
@@ -569,7 +569,11 @@ std::uint8_t channel(float value) {
     const auto water = shoreline->water();
     using Coordinates = std::pair<double, double>;
     using Ports = std::pair<Coordinates, Coordinates>;
-    std::map<Ports, RoadCenterline> voyages;
+    struct Voyage {
+      RoadCenterline path;
+      float freight;
+    };
+    std::map<Ports, Voyage> voyages;
     for (const auto& [key, route] : mapgen->map->roadMap) {
       if (!route || !route->seaPath || route->regions.size() < 3) continue;
       auto regions = route->regions;
@@ -581,19 +585,21 @@ std::uint8_t channel(float value) {
       }
       auto path = shippingPath(regions, *water);
       if (path.size() >= 2 && !voyages.count({first, last})) {
-        voyages.emplace(Ports{first, last}, std::move(path));
+        const auto demand = mapgen->map->transportDemand.between(*regions.front(), *regions.back());
+        voyages.emplace(Ports{first, last}, Voyage{std::move(path), demand.freight});
       }
     }
-    std::vector<std::pair<std::uint32_t, Ports>> order;
-    for (const auto& [ports, path] : voyages) {
-      order.emplace_back(trafficSeed(path.front()) ^ (trafficSeed(path.back()) * 2654435761u), ports);
+    std::vector<std::tuple<float, std::uint32_t, Ports>> order;
+    for (const auto& [ports, voyage] : voyages) {
+      const auto seed = trafficSeed(voyage.path.front()) ^ (trafficSeed(voyage.path.back()) * 2654435761u);
+      order.emplace_back(-voyage.freight, seed, ports);
     }
     std::sort(order.begin(), order.end());
     std::map<Coordinates, unsigned> departures;
-    for (const auto& [seed, ports] : order) {
+    for (const auto& [freight, seed, ports] : order) {
       if (boats.size() >= shipLimit) break;
       if (departures[ports.first] >= portLimit || departures[ports.second] >= portLimit) continue;
-      auto path = std::make_shared<TravelPath>(voyages.at(ports));
+      auto path = std::make_shared<TravelPath>(voyages.at(ports).path);
       if (path->length() < 12.f) continue;
       boats.emplace_back(std::move(path), TravelKind::MerchantShip, seed);
       ++departures[ports.first];

@@ -182,7 +182,7 @@ void ObjectsWindow::draw() {
                     (openedFunc<City>)[&](City * city) {
                       ImGui::Text("Name: %s", city->name.c_str());
                       ImGui::Text("Type: %s", city->typeName.c_str());
-                      ImGui::Text("Trade: %d", city->region->traffic);
+                      ImGui::Text("Route demand: %u", mapgen->map->transportDemand.regionLoad(*city->region));
 
                       ImGui::Text("Population: %d", city->population);
                       ImGui::Text("Urban cells: %zu", city->builtUp.size());
@@ -204,7 +204,7 @@ void ObjectsWindow::draw() {
       (openedFunc<Location>)[&](Location * city) {
         ImGui::Text("Name: %s", city->name.c_str());
         ImGui::Text("Type: %s", city->typeName.c_str());
-        ImGui::Text("Trade: %d", city->region->traffic);
+        ImGui::Text("Route demand: %u", mapgen->map->transportDemand.regionLoad(*city->region));
       },
       (titleFunc<Location>)[&](Location * city) {
         char t[60];

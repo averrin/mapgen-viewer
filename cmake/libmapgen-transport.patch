@@ -1,0 +1,38 @@
+diff --git a/include/mapgen/Map.hpp b/include/mapgen/Map.hpp
+--- a/include/mapgen/Map.hpp
++++ b/include/mapgen/Map.hpp
+@@ -4,6 +4,7 @@
+ #include "Region.hpp"
+ #include "River.hpp"
+ #include "Road.hpp"
++#include "mapgen/TransportDemand.hpp"
+ #include "micropather.h"
+ #include <cstring>
+ #include <memory>
+@@ -25,5 +26,6 @@
+   sf::Vector2<double> worldSize;
+   std::vector<Road *> roads;
+   std::map<std::pair<Location*, Location*>, Road*> roadMap;
+-
++  TransportDemand transportDemand;
++
+   std::string status = "";
+diff --git a/src/Simulator.cpp b/src/Simulator.cpp
+--- a/src/Simulator.cpp
++++ b/src/Simulator.cpp
+@@ -114,6 +114,8 @@
+   if (progress) progress({"Upgrading cities", 5, simulationPhases});
+   upgradeCities();
+   rebuildUrbanFootprints(*map);
++  if (progress) progress({"Estimating transport demand", 6, simulationPhases});
++  map->transportDemand.rebuild(*map);
+   if (progress) progress({"Founding roadside settlements", 6, simulationPhases});
+   foundRoadsideSettlements(*map, *_gen);
+   if (progress) progress({"Simulation ready", simulationPhases, simulationPhases});
+@@ -127,5 +129,6 @@
+ void Simulator::resetAll() {
+   map->status = "Reseting simulation results";
++  map->transportDemand = {};
+   for (auto c : map->cities) {
+     c->isCapital = false;
+     c->population = 1000;

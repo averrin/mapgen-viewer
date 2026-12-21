@@ -78,6 +78,9 @@ buildings, wells, and vegetation. Neighboring land biomes blend near shared
 edges. Trees, shrubs, and grass vary by biome and moisture. **MapGen → Info toggles → Vegetation** controls their visibility.
 Parcels vary in size, with finer detail near roads and in towns.
 Main roads and route markers follow a shared graph across cell boundaries.
+After urban growth, cities divide travel and freight demand among accessible
+markets. Population, specialization and route cost determine the load on shared
+roads and affect their opacity, crossing choices and roadside settlements.
 Local streets inherit the opacity of the main roads that feed them. Each town
 uses one street plan across its urban cells. Large cities add secondary streets,
 civic squares, markets, and denser street fronts. Ports and fishing villages

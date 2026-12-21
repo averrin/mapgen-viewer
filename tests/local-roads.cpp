@@ -88,6 +88,51 @@ void testRoadOpacity() {
   }
 }
 
+void testTransportDemand() {
+  std::array<Region, 7> cells;
+  auto& [portCell, farmCell, mineCell, junction, unusedRoad, isolatedCell, landmark] = cells;
+  City port(&portCell, "Port", PORT);
+  City farm(&farmCell, "Farm", AGRO);
+  City mine(&mineCell, "Mine", MINE);
+  City isolated(&isolatedCell, "Isolated", TRADE);
+  port.population = farm.population = mine.population = 9000;
+
+  Road nearby, remote, longer, track;
+  nearby.regions = {&portCell, &junction, &farmCell};
+  nearby.cost = 45.f;
+  remote.regions = {&portCell, &junction, &mineCell};
+  remote.cost = 5000.f;
+  longer.regions = {&farmCell, &unusedRoad, &portCell};
+  longer.cost = 120.f;
+  track.regions = {&portCell, &landmark};
+  track.cost = 15.f;
+  Map map;
+  map.worldSize = {400, 320};
+  map.regions = {&portCell, &farmCell, &mineCell, &junction, &unusedRoad, &isolatedCell, &landmark};
+  map.cities = {&port, &farm, &mine, &isolated};
+  map.roads = {&longer, &nearby, &remote, &track};
+  map.transportDemand.rebuild(map);
+
+  const auto& demand = map.transportDemand;
+  const auto close = demand.between(portCell, farmCell);
+  const auto far = demand.between(mineCell, portCell);
+  require(close.passengers > far.passengers && close.freight > far.freight && far.total() > 0.f,
+          "Route demand does not favor reachable nearby markets");
+  require(demand.between(farmCell, portCell).total() == close.total() &&
+          demand.edgeLoad(portCell, junction) == std::lround(close.total() + far.total()) &&
+          demand.edgeLoad(junction, farmCell) == std::lround(close.total()),
+          "The same journeys did not contribute to every edge of their route");
+  require(demand.edgeLoad(portCell, unusedRoad) == 0 && demand.regionLoad(isolatedCell) == 0 &&
+          demand.edgeLoad(portCell, landmark) == 1,
+          "Duplicate, unreachable, or service routes have incorrect demand");
+
+  farm.population = 36000;
+  map.transportDemand.rebuild(map);
+  require(demand.between(portCell, farmCell).total() > close.total() &&
+          demand.between(portCell, mineCell).total() < far.total(),
+          "A growing market did not attract traffic away from competing destinations");
+}
+
 void testRoadLoops() {
   RoadCenterline path{{0, 0}, {8, 0}, {8, 5}, {4, 5}, {4, -4}, {12, -4}};
   require(eraseRoadLoops(path) && path == RoadCenterline{{0, 0}, {4, 0}, {4, -4}, {12, -4}},
@@ -1144,6 +1189,7 @@ int main(int argc, char** argv) {
   try {
     testCrossing();
     testRoadOpacity();
+    testTransportDemand();
     testRoadLoops();
     testTravelPaces();
     testWaterTraffic();

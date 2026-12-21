@@ -12,7 +12,7 @@ InfoWindow::InfoWindow(sf::RenderWindow *w) : window(w) {
 }
 
 void InfoWindow::draw(Region* currentRegion, MapDetail level, const std::vector<Region*>& regions,
-                      const Province* province, const LocalFeature* feature) {
+                      const Province* province, const LocalFeature* feature, unsigned routeDemand) {
   if (!ImGui::Begin("Region info")) {
     ImGui::End();
     return;
@@ -137,7 +137,7 @@ void InfoWindow::draw(Region* currentRegion, MapDetail level, const std::vector<
   }
 
   if (ImGui::TreeNode("Economy")) {
-    ImGui::Text("Traffic: %d", currentRegion->traffic);
+    ImGui::Text("Route demand: %u", routeDemand);
     ImGui::Text("Minerals: %f", currentRegion->minerals);
     ImGui::Text("Goodness: %f", currentRegion->nice);
     if (currentRegion->fishery > 0.f) ImGui::Text("Fishing: %.0f%%", currentRegion->fishery * 100.f);
@@ -160,7 +160,6 @@ void InfoWindow::draw(Region* currentRegion, MapDetail level, const std::vector<
       ImGui::Text("Type: %s", currentRegion->location->typeName.c_str());
 
       if (currentRegion->city != nullptr) {
-        ImGui::Text("Trade: %d", currentRegion->city->region->traffic);
         ImGui::Text("Population: %d", currentRegion->city->population);
         ImGui::Text("Wealth: %f", currentRegion->city->wealth);
       }
