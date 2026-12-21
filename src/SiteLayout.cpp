@@ -45,6 +45,16 @@ bool fits(const LocalCellInput& cell, Point position, float radius) {
   return true;
 }
 
+std::optional<Point> riverBank(const RiverGeometry& rivers, Point dry, Point wet) {
+  if (rivers.contains(dry) || !rivers.contains(wet)) return std::nullopt;
+  for (int step = 0; step < 8; ++step) {
+    const auto middle = (dry + wet) / 2.f;
+    if (rivers.contains(middle)) wet = middle;
+    else dry = middle;
+  }
+  return (dry + wet) / 2.f;
+}
+
 struct Plan {
   LocalDetailMesh& mesh;
   Point origin;
@@ -96,8 +106,11 @@ float preferredSize(LocalSite site) {
   case LocalSite::Fishing: return 3.2f;
   case LocalSite::Lighthouse:
   case LocalSite::Cave: return 2.5f;
-  case LocalSite::Mill: return 3.2f;
-  case LocalSite::Bridge: return 0.f;
+  case LocalSite::Mill:
+  case LocalSite::Windmill: return 3.2f;
+  case LocalSite::Well: return 1.65f;
+  case LocalSite::Bridge:
+  case LocalSite::Ford: return 0.f;
   }
   return 3.f;
 }
@@ -157,12 +170,14 @@ void drawSite(const Plan& plan, LocalSite site) {
     plan.rect(ground, {0.065f, -0.56f}, {0.63f, 0.56f}, yard);
     plan.roof({0.12f, -0.49f}, {0.56f, -0.17f}, tile);
     plan.roof({0.24f, 0.12f}, {0.60f, 0.39f}, wood);
+    plan.roof({0.13f, 0.43f}, {0.35f, 0.58f}, tile);
     break;
   case LocalSite::Inn:
     plan.rect(ground, {-0.74f, -0.53f}, {0.74f, 0.53f}, paving);
     plan.roof({-0.66f, -0.46f}, {0.67f, -0.07f}, tile);
     plan.roof({-0.66f, -0.07f}, {-0.33f, 0.44f}, tile);
     plan.roof({0.39f, 0.10f}, {0.67f, 0.45f}, wood);
+    plan.roof({-0.18f, 0.24f}, {0.18f, 0.46f}, slate);
     break;
   case LocalSite::Mine:
     plan.rect(ground, {-0.73f, -0.53f}, {0.72f, 0.53f}, yard);
@@ -187,15 +202,35 @@ void drawSite(const Plan& plan, LocalSite site) {
     plan.disc({0.f, 0.15f}, 0.24f, sf::Color(36, 36, 34));
     plan.disc({0.52f, 0.29f}, 0.10f, stone);
     break;
+  case LocalSite::Well:
+    plan.rect(ground, {-0.53f, -0.51f}, {0.53f, 0.51f}, yard);
+    plan.disc({0.07f, 0.10f}, 0.43f, sf::Color(42, 37, 30, 125));
+    plan.disc({}, 0.41f, stone);
+    plan.disc({}, 0.27f, sf::Color(41, 82, 91));
+    plan.rect(buildings, {-0.39f, -0.075f}, {0.39f, 0.075f}, wood);
+    plan.rect(buildings, {-0.044f, 0.06f}, {0.044f, 0.24f}, sf::Color(219, 180, 119));
+    break;
   case LocalSite::Mill:
     plan.rect(ground, {-0.58f, -0.57f}, {0.64f, 0.57f}, yard);
     plan.roof({-0.44f, -0.40f}, {0.48f, 0.04f}, tile);
-    plan.disc({0.18f, 0.25f}, 0.25f, wood);
-    for (float x : {0.02f, 0.14f, 0.26f}) {
-      plan.rect(buildings, {x, 0.08f}, {x + 0.04f, 0.46f}, stone);
-    }
+    plan.roof({-0.43f, 0.16f}, {-0.03f, 0.43f}, slate);
     break;
-  case LocalSite::Bridge: break;
+  case LocalSite::Windmill:
+    plan.rect(ground, {-0.60f, -0.57f}, {0.60f, 0.57f}, yard);
+    plan.disc({0.08f, 0.10f}, 0.38f, sf::Color(42, 37, 30, 125));
+    plan.disc({}, 0.35f, stone);
+    plan.disc({}, 0.25f, tile);
+    for (unsigned blade = 0; blade < 4; ++blade) {
+      const Plan sail{plan.mesh, plan.origin, plan.along.rotatedBy(sf::degrees(25.f + blade * 90.f)), plan.scale};
+      sail.rect(buildings, {0.f, -0.035f}, {0.77f, 0.035f}, wood);
+      const std::array canvas{Point{0.25f, 0.024f}, Point{0.72f, 0.024f},
+                              Point{0.76f, 0.19f}, Point{0.34f, 0.15f}};
+      sail.polygon(buildings, canvas, sf::Color(233, 215, 170));
+    }
+    plan.disc({}, 0.09f, slate);
+    break;
+  case LocalSite::Bridge:
+  case LocalSite::Ford: break;
   }
 }
 
@@ -247,8 +282,9 @@ void drawDocks(LocalDetailMesh& mesh, const LocalCellInput& cell, LocalSite site
 std::optional<SitePlot> appendSiteLayout(LocalDetailMesh& mesh, const LocalCellInput& cell,
                                          LocalSite site, const std::vector<LocalSegment>& streets,
                                          const std::vector<LocalSegment>& waterways,
-                                         const std::vector<SitePlot>& occupied) {
-  if (cell.boundary.size() < 3 || site == LocalSite::Bridge) return std::nullopt;
+                                         const std::vector<SitePlot>& occupied,
+                                         const RiverGeometry* rivers) {
+  if (cell.boundary.size() < 3 || isRiverCrossing(site)) return std::nullopt;
   Point axis{1.f, 0.f};
   if (!cell.roadCrossings.empty()) {
     const auto leading = std::max_element(cell.roadCrossings.begin(), cell.roadCrossings.end(),
@@ -284,6 +320,7 @@ std::optional<SitePlot> appendSiteLayout(LocalDetailMesh& mesh, const LocalCellI
     coast = project(cell.center, *millBank);
     axis = unit(millBank->second - millBank->first);
   }
+  const auto bank = site == LocalSite::Mill && rivers ? riverBank(*rivers, cell.center, coast) : std::nullopt;
   const bool needsBank = shore || site == LocalSite::Mill;
   const Point across{-axis.y, axis.x};
   const Point inland = unit(cell.center - coast);
@@ -291,8 +328,9 @@ std::optional<SitePlot> appendSiteLayout(LocalDetailMesh& mesh, const LocalCellI
   for (float factor : {1.f, 0.76f, 0.54f, 0.36f}) {
     const float scale = preferredSize(site) * factor;
     const float radius = scale * 1.06f;
-    const float bankSetback = site == LocalSite::Mill ? radius + 1.45f : radius * 1.25f + 0.30f;
-    const auto shoreCandidate = coast + inland * bankSetback;
+    const float bankSetback = site == LocalSite::Mill ? radius + (bank ? 0.80f : 1.45f) :
+                                                        radius * 1.25f + 0.30f;
+    const auto shoreCandidate = bank.value_or(coast) + inland * bankSetback;
     const auto candidate = needsBank ? shoreCandidate : cell.center;
     const float offset = radius + 1.25f;
     const std::array positions{candidate, candidate + (across * side + axis * 0.3f) * offset,
@@ -302,6 +340,12 @@ std::optional<SitePlot> appendSiteLayout(LocalDetailMesh& mesh, const LocalCellI
       candidate - (axis + across * side) * offset, cell.center};
     for (const auto position : positions) {
       if (!fits(cell, position, radius)) continue;
+      if (rivers) {
+        const auto frontage = axis * (scale * 0.81f);
+        const auto depth = across * (scale * 0.76f);
+        if (!rivers->dryFootprint({position - frontage - depth, position + frontage - depth,
+                                   position + frontage + depth, position - frontage + depth})) continue;
+      }
       const auto clear = [&](const std::vector<LocalSegment>& segments, float margin) {
         const auto clearance = radius + margin;
         return std::none_of(segments.begin(), segments.end(), [&](const auto& segment) {
@@ -309,8 +353,11 @@ std::optional<SitePlot> appendSiteLayout(LocalDetailMesh& mesh, const LocalCellI
         });
       };
       if (!clear(streets, 0.67f) || !clear(waterways, 1.3f)) continue;
-      if (site == LocalSite::Mill && distanceSquared(position, *millBank) > (radius + 3.f) * (radius + 3.f)) {
-        continue;
+      std::optional<Point> wheelPosition;
+      if (site == LocalSite::Mill) {
+        const auto channel = project(position, *millBank);
+        wheelPosition = rivers ? riverBank(*rivers, position, channel) : std::optional{channel};
+        if (!wheelPosition || (*wheelPosition - position).lengthSquared() > (radius + 2.8f) * (radius + 2.8f)) continue;
       }
       if (std::any_of(occupied.begin(), occupied.end(), [&](const SitePlot& plot) {
             const auto separation = radius + plot.radius + 0.1f;
@@ -327,11 +374,20 @@ std::optional<SitePlot> appendSiteLayout(LocalDetailMesh& mesh, const LocalCellI
         }
       }
       const auto access = cell.center;
-      if (feeder && (site == LocalSite::Farm || site == LocalSite::Inn || site == LocalSite::Mill) &&
-          crossesWater(access, position, waterways)) continue;
+      if (feeder && (site == LocalSite::Farm || site == LocalSite::Inn || site == LocalSite::Mill ||
+                     site == LocalSite::Windmill) && crossesWater(access, position, waterways)) continue;
       const bool faceWater = site == LocalSite::Mill && across.dot(coast - position) < 0.f;
       drawSite({mesh, position, faceWater ? -axis : axis, scale}, site);
-      if ((feeder && !cell.townPlan) || (shore && (feeder || cell.landing))) {
+      if (wheelPosition) {
+        const auto shaft = *wheelPosition - position;
+        const Plan wheel{mesh, *wheelPosition, unit(shaft), scale};
+        wheel.rect(mesh.buildings, {-shaft.length() / scale + 0.13f, -0.065f}, {0.f, 0.065f}, stone);
+        wheel.rect(mesh.buildings, {-0.24f, -0.33f}, {0.17f, 0.33f}, wood);
+        for (float y : {-0.26f, -0.10f, 0.06f, 0.22f}) {
+          wheel.rect(mesh.buildings, {-0.27f, y}, {0.21f, y + 0.045f}, paving);
+        }
+      }
+      if (site != LocalSite::Well && ((feeder && !cell.townPlan) || (shore && (feeder || cell.landing)))) {
         const auto entrance = position + unit(access - position) * (radius * 0.48f);
         const unsigned traffic = feeder ? feeder->traffic : 0;
         drawTrack(mesh, access, entrance, traffic, waterways);

@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-Walker::Walker(const std::vector<sf::Vector2f>& route, bool reverse) {
+Walker::Walker(const std::vector<sf::Vector2f>& route, bool reverse, bool bySea) : bySea(bySea) {
   path.reserve(route.size());
   for (const auto position : route) {
     const float distance = path.empty() ? 0.f :

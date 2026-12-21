@@ -1,0 +1,11 @@
+diff --git a/include/mapgen/MapGenerator.hpp b/include/mapgen/MapGenerator.hpp
+--- a/include/mapgen/MapGenerator.hpp
++++ b/include/mapgen/MapGenerator.hpp
+@@ -39,6 +39,7 @@ public:
+   int getRelax();
+   float getFrequency();
+   int getSeed();
++  const utils::NoiseMap& heightMap() const { return _heightMap; }
+   Region *getRegion(Region* r, sf::Vector2f pos);
+   void seed();
+   std::vector<Region *> getRegions();

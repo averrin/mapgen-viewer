@@ -36,7 +36,9 @@ public:
   bool locations = true;
   bool states = true;
   bool areas = false;
-  bool provinceColors = true;
+  bool provinceColors = false;
+  bool vegetation = true;
+  bool relief = true;
   bool showWalkers = true;
   bool labels = true;
   bool blur = false;
@@ -84,6 +86,8 @@ private:
   };
 
   sf::Texture iconAtlas;
+  sf::Texture reliefTexture;
+  bool reliefReady = false;
   std::map<LocationType, sf::IntRect> iconTiles;
   std::vector<Landmark> landmarks;
   std::vector<CityLabel> cityLabels;
@@ -104,6 +108,8 @@ private:
   LayersManager layers;
   LocalMap localMap;
   std::shared_ptr<const RiverGeometry> riverGeometry;
+  std::shared_ptr<const Shoreline> shoreline;
+  std::vector<sf::Vertex> riverMesh;
   sf::Color bgColor{23, 23, 23};
   MapGenerator *mapgen;
   const Administration& administration;
@@ -115,7 +121,6 @@ private:
   bool detailedRoadsBuilt = false;
   std::vector<Walker> walkers;
   sf::Shader shader_blur;
-  sf::Shader shader_mask;
   float uiScale;
 
   void cameraChanged();

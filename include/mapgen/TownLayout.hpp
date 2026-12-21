@@ -23,6 +23,7 @@ struct LocalTownInput {
   unsigned population = 0;
   bool capital = false;
   std::shared_ptr<const RiverGeometry> rivers;
+  std::shared_ptr<const std::vector<RiverCrossing>> arterialCrossings;
 };
 
 void appendTownLayout(LocalDetailMesh& mesh, const LocalTownInput& town);

@@ -2,13 +2,15 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <vector>
 
+#include <SFML/Graphics/Image.hpp>
 #include <SFML/Graphics/Vertex.hpp>
 
 enum class TerrainLayer : std::size_t {
-  Water, Shore, Land, Forest, Lakes, StateAreas, Urban, Heights, Temperature, Humidity, Count
+  Water, Shore, Land, Forest, Lakes, StateAreas, Urban, Relief, Heights, Temperature, Humidity, Count
 };
 enum class TerrainTexture : std::size_t { None, Forest, Sand, Snow, Prairie, Outline, Count };
 
@@ -28,6 +30,7 @@ struct TerrainCell {
   std::optional<sf::Color> heightOverlay;
   std::optional<sf::Color> temperatureOverlay;
   std::optional<sf::Color> humidityOverlay;
+  std::optional<sf::Vector2f> shorelineCenter;
 };
 
 using TerrainBatches = std::array<
@@ -35,4 +38,7 @@ using TerrainBatches = std::array<
     static_cast<std::size_t>(TerrainLayer::Count)>;
 
 TerrainBatches buildTerrainMesh(const std::vector<TerrainCell>& cells,
-                                bool softenCoasts, float shoreOffset);
+                                bool softenCoasts, float shoreOffset,
+                                sf::Vector2f reliefWorldSize, std::uint8_t reliefOpacity,
+                                bool blendBiomes = false);
+sf::Image buildTerrainRelief(sf::Vector2i size, const float* heights, std::size_t stride);

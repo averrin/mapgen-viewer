@@ -345,6 +345,9 @@ void Application::drawControls() {
     ImGui::TreePop();
   }
   if (ImGui::TreeNode("Special layers")) {
+    if (ImGui::Checkbox("Terrain relief", &painter->relief)) {
+      painter->invalidate();
+    }
     if (ImGui::Checkbox("Edges", &painter->edges)) {
       painter->invalidate();
     }
@@ -376,6 +379,7 @@ void Application::drawControls() {
       painter->invalidate();
     }
     ImGui::Checkbox("Route markers", &painter->showWalkers);
+    ImGui::Checkbox("Vegetation", &painter->vegetation);
     if (ImGui::Checkbox("Labels", &painter->labels)) {
       painter->invalidate();
     }

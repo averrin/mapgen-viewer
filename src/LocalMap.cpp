@@ -17,6 +17,7 @@
 
 #include "mapgen/Layers.hpp"
 #include "mapgen/LocalDetail.hpp"
+#include "mapgen/Shoreline.hpp"
 #include "mapgen/Map.hpp"
 #include "mapgen/TownLayout.hpp"
 #include "mapgen/Walker.hpp"
@@ -44,6 +45,7 @@ struct Tile {
   std::unique_ptr<Layer> parcels;
   std::unique_ptr<Layer> streets;
   std::unique_ptr<Layer> buildings;
+  std::unique_ptr<Layer> vegetation;
   std::vector<Walker> walkers;
   std::vector<LocalFeature> features;
   std::size_t lastVisible = 0;
@@ -54,6 +56,7 @@ struct TileInput {
   TileKey key;
   LocalTownInput layout;
   bool isTown;
+  std::vector<RoadClearance> mainRoads;
 };
 
 struct TileResult {
@@ -77,6 +80,16 @@ std::optional<LocalSite> siteType(const Location* location) {
   case INN: return LocalSite::Inn;
   }
   return std::nullopt;
+}
+
+VegetationCover vegetationFor(const Biom& biome) {
+  if (biome == biom::RAIN_FORREST) return VegetationCover::Rainforest;
+  if (biome == biom::FORREST) return VegetationCover::Woodland;
+  if (biome == biom::GRASS || biome == biom::MEADOW || biome == biom::PRAIRIE)
+    return VegetationCover::Meadow;
+  if (biome == biom::DESERT || biome == biom::SAND || biome == biom::ROCK)
+    return VegetationCover::Sparse;
+  return VegetationCover::None;
 }
 
 std::uint32_t cellSeed(const Region& region, std::size_t index) {
@@ -121,9 +134,13 @@ struct LocalMap::Cache {
   std::unordered_map<const Region*, sf::Vector2f> landings;
   std::unordered_set<const Cell*> waterCells;
   std::shared_ptr<const RiverGeometry> rivers;
+  std::shared_ptr<const Shoreline> shoreline;
   std::future<std::vector<TileResult>> job;
   std::vector<TileResult> pending;
-  std::vector<LocalFeature> arterialBridges;
+  std::vector<LocalFeature> arterialCrossings;
+  std::shared_ptr<const std::vector<RiverCrossing>> crossingPlan;
+  std::map<std::size_t, sf::Vector2f> roadAnchors;
+  std::vector<RoadClearance> mainRoads;
   std::optional<sf::View> previousView;
   sf::Vector2f motion;
   const bool profile = std::getenv("MAPGEN_LOCAL_PROFILE") != nullptr;
@@ -199,6 +216,8 @@ struct LocalMap::Cache {
       tile.streets->addMesh(std::move(result.mesh.streets));
       tile.buildings = std::make_unique<Layer>("local buildings");
       tile.buildings->addMesh(std::move(result.mesh.buildings));
+      tile.vegetation = std::make_unique<Layer>("local vegetation");
+      tile.vegetation->addMesh(std::move(result.mesh.vegetation));
       tile.walkers.clear();
       tile.features = std::move(result.mesh.features);
       for (const auto& path : result.mesh.walks) {
@@ -217,9 +236,13 @@ struct LocalMap::Cache {
       results.reserve(inputs.size());
       for (const auto& input : inputs) {
         TileResult result{input.key, {}};
-        for (const auto& cell : input.layout.cells) appendLocalDetail(result.mesh, cell, input.layout.waterways);
+        for (const auto& cell : input.layout.cells) {
+          appendLocalDetail(result.mesh, cell, input.layout.waterways, input.layout.rivers.get());
+        }
         if (input.layout.rivers) input.layout.rivers->clipRoads(result.mesh.streets);
         if (input.isTown) appendTownLayout(result.mesh, input.layout);
+        if (input.layout.rivers) input.layout.rivers->clipRoads(result.mesh.ground);
+        appendVegetation(result.mesh, input.layout.cells, input.mainRoads, input.layout.rivers.get());
         results.push_back(std::move(result));
       }
       return results;
@@ -233,7 +256,16 @@ struct LocalMap::Cache {
     for (const auto& [region, seed] : tile.cells) {
       LocalCellInput cell{{}, sf::Vector2f(*region->site), {}, anchors.at(region), seed,
                           input.isTown ? LocalLandUse::Town : LocalLandUse::Countryside, region->biom.feritlity};
-      for (const auto point : region->getPoints()) cell.boundary.emplace_back(*point);
+      const auto roadAnchor = roadAnchors.find(cell.parent);
+      if (roadAnchor != roadAnchors.end()) cell.center = roadAnchor->second;
+      cell.cover = vegetationFor(region->biom);
+      cell.moisture = region->humidity;
+      if (shoreline) {
+        cell.boundary = shoreline->boundary(cell.parent);
+        cell.shoreBlend = shoreline->edges(cell.parent);
+      } else {
+        for (const auto point : region->getPoints()) cell.boundary.emplace_back(*point);
+      }
       if (const auto* city = tile.town) {
         cell.residents = static_cast<unsigned>(city->population) /
                          std::max<std::size_t>(1, city->builtUp.size());
@@ -262,9 +294,18 @@ struct LocalMap::Cache {
     }
     if (input.isTown) copyTownInputs(tile, layout);
     layout.rivers = rivers;
+    layout.arterialCrossings = crossingPlan;
     if (rivers) {
       constexpr sf::Vector2f padding{5.f, 5.f};
       layout.waterways = rivers->centerlines({tile.bounds.position - padding, tile.bounds.size + padding * 2.f});
+    }
+    const auto low = tile.bounds.position - sf::Vector2f{3.f, 3.f};
+    const auto high = tile.bounds.position + tile.bounds.size + sf::Vector2f{3.f, 3.f};
+    for (const auto& road : mainRoads) {
+      const auto& [a, b] = road.segment;
+      if (std::min(a.x, b.x) > high.x || std::max(a.x, b.x) < low.x ||
+          std::min(a.y, b.y) > high.y || std::max(a.y, b.y) < low.y) continue;
+      input.mainRoads.push_back(road);
     }
     tile.queued = true;
     return input;
@@ -320,6 +361,7 @@ struct LocalMap::Cache {
       outside[i]->parcels.reset();
       outside[i]->streets.reset();
       outside[i]->buildings.reset();
+      outside[i]->vegetation.reset();
       outside[i]->walkers.clear();
       outside[i]->features.clear();
     }
@@ -338,8 +380,12 @@ void LocalMap::reset() {
   cache->waterCells.clear();
   cache->anchors.clear();
   cache->rivers.reset();
+  cache->shoreline.reset();
   cache->pending.clear();
-  cache->arterialBridges.clear();
+  cache->arterialCrossings.clear();
+  cache->crossingPlan.reset();
+  cache->roadAnchors.clear();
+  cache->mainRoads.clear();
   cache->previousView.reset();
   cache->motion = {};
   cache->indexed = false;
@@ -363,8 +409,16 @@ void LocalMap::setRiverGeometry(std::shared_ptr<const RiverGeometry> rivers) {
   cache->rivers = std::move(rivers);
 }
 
-void LocalMap::setArterialBridges(std::vector<LocalFeature> features) {
-  cache->arterialBridges = std::move(features);
+void LocalMap::setShoreline(std::shared_ptr<const Shoreline> shoreline) {
+  cache->shoreline = std::move(shoreline);
+}
+void LocalMap::setArterialCrossings(std::vector<LocalFeature> features, std::vector<RiverCrossing> crossings,
+                                 std::map<std::size_t, sf::Vector2f> roadAnchors,
+                                 std::vector<RoadClearance> mainRoads) {
+  cache->arterialCrossings = std::move(features);
+  cache->crossingPlan = std::make_shared<const std::vector<RiverCrossing>>(std::move(crossings));
+  cache->roadAnchors = std::move(roadAnchors);
+  cache->mainRoads = std::move(mainRoads);
 }
 
 std::optional<LocalFeature> LocalMap::featureAt(sf::Vector2f position, bool roads) const {
@@ -372,7 +426,7 @@ std::optional<LocalFeature> LocalMap::featureAt(sf::Vector2f position, bool road
   float nearest = std::numeric_limits<float>::max();
   const auto inspect = [&](const auto& features) {
     for (const auto& feature : features) {
-      if (!roads && feature.kind == LocalSite::Bridge) continue;
+      if (!roads && isRiverCrossing(feature.kind)) continue;
       const auto length = (position - feature.position).lengthSquared();
       if (length <= feature.radius * feature.radius && length < nearest) {
         nearest = length;
@@ -380,7 +434,7 @@ std::optional<LocalFeature> LocalMap::featureAt(sf::Vector2f position, bool road
       }
     }
   };
-  inspect(cache->arterialBridges);
+  inspect(cache->arterialCrossings);
   for (const auto& [key, tile] : cache->tiles) {
     if (tile.features.empty()) continue;
     constexpr sf::Vector2f padding{8.f, 8.f};
@@ -391,7 +445,7 @@ std::optional<LocalFeature> LocalMap::featureAt(sf::Vector2f position, bool road
 }
 
 void LocalMap::draw(sf::RenderTarget& target, const sf::View& view, bool roads, bool showWalkers,
-                    float elapsed, bool waitForVisible) {
+                    float elapsed, bool waitForVisible, bool vegetation) {
   auto& state = *cache;
   const bool profiling = state.profile && state.frame < 1200;
   const auto started = profiling ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -457,7 +511,8 @@ void LocalMap::draw(sf::RenderTarget& target, const sf::View& view, bool roads, 
                                          [&](const auto& entry) { return entry.key == item.first; });
         if (result == state.pending.end()) continue;
         const auto vertices = result->mesh.ground.size() + result->mesh.edges.size() +
-                              result->mesh.streets.size() + result->mesh.buildings.size();
+                              result->mesh.streets.size() + result->mesh.buildings.size() +
+                              result->mesh.vegetation.size();
         if (!waitForVisible && (uploaded >= 2 || (uploaded && uploadVertices + vertices > 24000))) return;
         state.upload(std::move(*result));
         state.pending.erase(result);
@@ -494,6 +549,7 @@ void LocalMap::draw(sf::RenderTarget& target, const sf::View& view, bool roads, 
     if (tile->parcels) tile->parcels->drawGeometry(target);
   }
   for (const auto& [key, tile] : tiles) {
+    if (vegetation && tile->vegetation) tile->vegetation->drawGeometry(target);
     if (tile->streets && roads) tile->streets->drawGeometry(target);
     if (tile->buildings) tile->buildings->drawGeometry(target);
   }
@@ -504,7 +560,7 @@ void LocalMap::draw(sf::RenderTarget& target, const sf::View& view, bool roads, 
         const auto position = walker.shape.getPosition();
         if (state.rivers && state.rivers->contains(position)) {
           const auto feature = featureAt(position, roads);
-          if (!feature || feature->kind != LocalSite::Bridge) continue;
+          if (!feature || !isRiverCrossing(feature->kind)) continue;
         }
         target.draw(walker.shape);
       }

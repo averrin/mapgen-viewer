@@ -1,7 +1,12 @@
 #include "mapgen/LocalDetail.hpp"
+#include "mapgen/Layers.hpp"
 #include "mapgen/LocalMap.hpp"
 #include "mapgen/Map.hpp"
 #include "mapgen/SiteLayout.hpp"
+#include "mapgen/Shoreline.hpp"
+#include "mapgen/TerrainMesh.hpp"
+#include "mapgen/Tributaries.hpp"
+#include "mapgen/Vegetation.hpp"
 #include "mapgen/TownLayout.hpp"
 
 #include <Edge.h>
@@ -32,6 +37,7 @@ bool sameVertices(const std::vector<sf::Vertex>& a, const std::vector<sf::Vertex
 bool sameLayout(const LocalDetailMesh& a, const LocalDetailMesh& b) {
   return sameVertices(a.ground, b.ground) && sameVertices(a.edges, b.edges) &&
          sameVertices(a.streets, b.streets) && sameVertices(a.buildings, b.buildings) &&
+         sameVertices(a.vegetation, b.vegetation) &&
          a.walks == b.walks;
 }
 
@@ -175,7 +181,7 @@ void testSites() {
 }
 
 void testFeatureAccess() {
-  LocalCellInput cell{{{0,0},{40,0},{40,40},{0,40}}, {20,20}, {}, 12, 14,
+  LocalCellInput cell{{{0,0},{40,0},{40,40},{0,40}}, {20,20}, {}, 12, 35,
                       LocalLandUse::Countryside, 0.8f};
   cell.site = LocalSite::Inn;
   cell.siteName = "Crossfield Inn";
@@ -185,32 +191,66 @@ void testFeatureAccess() {
   cell.roadCrossings = {{{RoadPointKind::Crossing, 12, 13}, {40.f, 20.f}, 7}};
   LocalDetailMesh onRoute;
   appendLocalDetail(onRoute, cell);
-  require(onRoute.features.size() == 1 && onRoute.features[0].name == "Crossfield Inn" &&
+  require(!onRoute.features.empty() && onRoute.features[0].name == "Crossfield Inn" &&
           !onRoute.streets.empty() && coveredByStreet(cell.center, onRoute.streets),
           "A named inn lost its road access or identity");
+  require(std::any_of(onRoute.features.begin(), onRoute.features.end(), [&](const auto& feature) {
+            return feature.kind == LocalSite::Well && feature.position != onRoute.features.front().position;
+          }), "An inn with yard space did not get a separate well");
 
   cell.site.reset();
   const std::vector<LocalSegment> bank{{{0.f, 30.f}, {40.f, 30.f}}};
+  RiverGeometry water;
+  water.addStrip({{{0,28}}, {{0,32}}, {{40,28}}, {{40,32}}});
   LocalDetailMesh mill;
-  appendLocalDetail(mill, cell, bank);
-  require(std::any_of(mill.features.begin(), mill.features.end(), [](const auto& feature) {
-            return feature.kind == LocalSite::Mill;
-          }), "A river and feeder road did not produce a mill");
+  appendLocalDetail(mill, cell, bank, &water);
+  require(std::any_of(mill.features.begin(), mill.features.end(), [&](const auto& feature) {
+            return feature.kind == LocalSite::Mill && !water.contains(feature.position);
+          }) && std::any_of(mill.buildings.begin(), mill.buildings.end(), [&](const auto& vertex) {
+            return water.contains(vertex.position);
+          }), "A watermill did not keep its building dry and its wheel in the river");
 
+  LocalDetailMesh windmill, woods;
+  cell.cover = VegetationCover::Meadow;
+  appendLocalDetail(windmill, cell);
+  cell.cover = VegetationCover::Woodland;
+  appendLocalDetail(woods, cell);
+  const auto hasWindmill = [](const LocalDetailMesh& mesh) {
+    return std::any_of(mesh.features.begin(), mesh.features.end(), [](const auto& feature) {
+      return feature.kind == LocalSite::Windmill;
+    });
+  };
+  require(hasWindmill(windmill) && !windmill.buildings.empty() && !hasWindmill(woods),
+          "Windmills must have geometry and use open countryside");
+}
+
+void testSeaRoutesAtRiverMouth() {
+  const std::vector<RoadNode> nodes{{{2, 15}, true}, {{40, 15}, false}, {{2, 5}, true},
+                                    {{40, 5}, true}, {{48, 15}, false}, {{46, 26}, false}};
+  auto paths = buildRoadMesh(nodes, {{0, 1, 25}, {2, 3, 25}, {1, 4, 25}, {1, 5, 25}});
+  RiverGeometry river;
+  river.addStrip({{{16, 0}}, {{24, 0}}, {{16, 24}}, {{24, 24}}});
+  river.clipRoads(paths.vertices);
+  require(!coveredByStreet({20, 5}, paths.vertices) && coveredByStreet({20, 15}, paths.seaVertices) &&
+          coveredByStreet({40, 15}, paths.seaVertices),
+          "River clipping removed part of a shipping route or left a dry road underwater");
 }
 
 void testBridgeGeometry() {
   RiverGeometry river;
-  river.addStrip({{{13.f, 5.f}}, {{15.f, 5.f}}, {{15.f, 20.f}}, {{22.f, 20.f}},
-                  {{24.f, 35.f}}, {{30.f, 35.f}}});
-  const std::vector<sf::Vector2f> road{{2.f, 20.f}, {19.f, 20.f}, {38.f, 20.f}};
+  river.addStrip({{{15.f, 5.f}}, {{22.f, 5.f}}, {{15.f, 20.f}}, {{22.f, 20.f}},
+                  {{15.f, 35.f}}, {{22.f, 35.f}}});
+  const RoadCenterline road{{2.f, 13.f}, {19.f, 20.f}, {38.f, 26.f}};
   LocalDetailMesh crossing;
   std::size_t ordinal = 0;
   appendBridges(crossing.streets, crossing.features, road, river, 12, ordinal, 1.1f);
+  const auto spans = river.crossings(road, 1.1f);
   require(crossing.features.size() == 1 && crossing.features.front().kind == LocalSite::Bridge &&
-          (crossing.features.front().position - sf::Vector2f(18.5f, 20.f)).length() < 0.001f &&
-          coveredByStreet({14.8f, 20.f}, crossing.streets) && coveredByStreet({22.2f, 20.f}, crossing.streets),
-          "Bridge did not reach both rendered banks across a cell seam");
+          spans.size() == 1 && spans.front().path.size() == 2 &&
+          std::abs((spans.front().path.front() - spans.front().path.back()).y) < 0.001f &&
+          coveredByStreet({14.8f, spans.front().center.y}, crossing.streets) &&
+          coveredByStreet({22.2f, spans.front().center.y}, crossing.streets),
+          "Bridge did not cross both banks at right angles to the river");
 
   auto main = buildRoadMesh({{{2, 20}, true}, {{38, 20}, true}}, {{0, 1, 25}});
   const float before = area(main.vertices);
@@ -226,10 +266,400 @@ void testBridgeGeometry() {
   require(alongBank && alongBank->front() == bankRoad.front() && alongBank->back() == bankRoad.back() &&
           std::none_of(alongBank->begin(), alongBank->end(), [&](auto point) { return river.contains(point); }),
           "A same-bank road was not redirected along dry ground");
-  require(river.crossings({{11.f, 3.f}, {16.f, 10.f}, {23.f, 21.f}}, 1.f).empty(),
+  require(river.crossings({{18.f, 3.f}, {18.f, 10.f}, {23.f, 21.f}}, 1.f).empty(),
           "Following the water from its source produced a bridge");
   require(river.crossings({{10.f, 2.f}, {29.f, 2.f}}, 1.f).empty(),
           "A road outside the visible river geometry produced a floating bridge");
+
+  RiverGeometry diagonal;
+  diagonal.addStrip({{{-2,2}}, {{2,-2}}, {{38,42}}, {{42,38}}});
+  const auto across = diagonal.crossings({{2,24}, {42,24}}, 0.8f);
+  require(across.size() == 1 &&
+          std::abs((across.front().path.back() - across.front().path.front()).dot({1,1})) < 0.001f,
+          "A bridge across a diagonal channel was not perpendicular to it");
+}
+
+void testSharedBridges() {
+  RiverGeometry river;
+  std::vector<sf::Vertex> strip;
+  for (float y = -140.f; y <= 450.f; y += 5.f) {
+    strip.push_back({{18.f, y}});
+    strip.push_back({{22.f, y}});
+  }
+  river.addStrip(strip);
+  const std::vector<RiverRoad> roads{
+      {{{2.f, 31.f}, {38.f, 31.f}}, 3, 0.6f, 1},
+      {{{2.f, 19.f}, {38.f, 19.f}}, 62, 1.f, 2},
+      {{{38.f, 34.f}, {2.f, 34.f}}, 7, 0.64f, 3},
+      {{{2.f, 278.f}, {38.f, 278.f}}, 8, 0.7f, 4}};
+  const auto plan = river.planRoads(roads);
+  require(plan.crossings.size() == 2 && plan.crossings.front().parent == 2,
+          "Neighboring crossings did not share the busy road's bridge");
+  require(plan.paths[0] && plan.paths[1] && plan.paths[2] && plan.paths[3],
+          "A path did not get connected to its bridge deck");
+  const auto& bridge = plan.crossings.front().span.path;
+  for (const auto i : {0, 2}) {
+    const auto& path = *plan.paths[i];
+    require(path.front() == roads[i].path.front() && path.back() == roads[i].path.back() &&
+            std::find(path.begin(), path.end(), bridge.front()) != path.end() &&
+            std::find(path.begin(), path.end(), bridge.back()) != path.end(),
+            "A rerouted road lost its endpoints or missed the shared deck");
+    const auto wet = river.crossings(path, roads[i].halfWidth);
+    require(wet.size() == 1 && (wet.front().center - plan.crossings.front().span.center).length() < 0.1f,
+            "A rerouted road touched another part of the river");
+  }
+  const auto town = river.planRoads({roads[0]}, plan.crossings);
+  require(town.crossings.empty() && town.paths[0], "A local street ignored the existing arterial bridge");
+
+  const RiverRoad parallel{{{12, 40}, {15.9f, 46}, {16.9f, 51}, {17.f, 57}, {16.2f, 63}, {12, 70}},
+                          5, 0.65f, 8};
+  const auto beside = river.planRoads({parallel});
+  require(beside.crossings.empty() && beside.paths[0] &&
+          std::count_if(beside.paths[0]->begin(), beside.paths[0]->end(), [](auto point) {
+            return std::abs(point.x - 16.65f) < 0.01f;
+          }) >= 2 && std::all_of(beside.paths[0]->begin(), beside.paths[0]->end(), [](auto point) {
+            return point.x < 18.f;
+          }), "A river road did not follow its original bank");
+
+  const auto left = river.roadAnchor({20, 45}, {5, 45});
+  const auto right = river.roadAnchor({20, 45}, {37, 45});
+  require(left.x < 18.f && right.x > 22.f && !river.contains(left) && !river.contains(right),
+          "A wet junction was not anchored on the approach side");
+
+  const RiverRoad shallow{{{3, 10}, {18.2f, 20}, {21.8f, 100}, {39, 110}}, 4, 0.6f, 9};
+  const auto perpendicular = river.planRoads({shallow});
+  require(perpendicular.crossings.size() == 1 && perpendicular.paths[0] &&
+          perpendicular.crossings[0].span.length < 7.f,
+          "An isolated shallow crossing did not get a short transverse bridge");
+}
+
+void testBridgeConstructionCost() {
+  RiverGeometry channel;
+  channel.addStrip({{{21,-150}}, {{29,-150}}, {{21,23}}, {{29,23}}, {{23.5f,37}}, {{26.5f,37}},
+                    {{23.5f,160}}, {{26.5f,160}}});
+  const RiverRoad route{{{9, 20}, {41, 20}}, 14, 0.9f, 1};
+  const auto narrow = channel.planRoads({route});
+  require(narrow.crossings.size() == 1 && narrow.paths.front() && !narrow.paths.front()->empty() &&
+          narrow.crossings.front().waterWidth < 4.f && narrow.crossings.front().span.center.y > 30.f,
+          "The route built a wider bridge even though a narrow section was reachable");
+
+  RiverGeometry headwater;
+  headwater.addStrip({{{22,12}}, {{28,12}}, {{22,52}}, {{28,52}}});
+  const RiverRoad nearSource{{{10, 20}, {40, 20}}, 6, 0.9f, 1};
+  const auto around = headwater.planRoads({nearSource});
+  require(around.crossings.empty() && around.paths.front() && around.paths.front()->size() >= 4 &&
+          std::any_of(around.paths.front()->begin(), around.paths.front()->end(),
+                      [](auto point) { return point.y < 12.f; }),
+          "A short detour around a river source still commissioned a bridge");
+
+  RiverGeometry valley;
+  std::vector<sf::Vertex> strip;
+  for (float y = -140.f; y <= 340.f; y += 4.f) {
+    strip.push_back({{22.f, y}});
+    strip.push_back({{28.f, y}});
+  }
+  valley.addStrip(strip);
+  std::vector<RiverRoad> roads;
+  for (float y = 20.f; y <= 180.f; y += 20.f) {
+    roads.push_back({{{10, y}, {40, y}}, 40, 0.9f, roads.size()});
+  }
+  const auto shared = valley.planRoads(roads);
+  require(shared.crossings.size() <= roads.size() / 2 &&
+          std::all_of(shared.paths.begin(), shared.paths.end(), [](const auto& path) {
+            return path && path->size() >= 4;
+          }), "Higher construction cost did not consolidate crossings while preserving routes");
+}
+
+void testFords() {
+  const std::vector<sf::Vertex> stream{{{24,0}}, {{26,0}}, {{24,46}}, {{26,46}},
+                                       {{24,92}}, {{26,92}}};
+  const RiverRoad lane{{{12, 38}, {38, 38}}, 9, 0.75f, 3};
+  RiverGeometry valley;
+  valley.addStrip(stream);
+  constexpr sf::Vector2i size{64, 96};
+  std::vector<float> heights(size.x * size.y, 0.48f);
+  valley.sampleFordTerrain(heights.data(), size, size.x);
+  const auto plan = valley.planRoads({lane});
+  require(plan.crossings.size() == 1 && plan.crossings.front().kind == CrossingKind::Ford &&
+          plan.paths.front() && plan.paths.front()->size() >= 4 &&
+          (plan.crossings.front().span.center - sf::Vector2f{25, 38}).length() < 1.f,
+          "The road along a shallow stream did not choose a direct ford");
+
+  const auto reused = valley.planRoads({lane}, plan.crossings);
+  require(reused.crossings.empty() && reused.paths.front() == plan.paths.front(),
+          "The stream crossing was not reused by the next road");
+  LocalDetailMesh drawn;
+  appendCrossing(drawn.streets, drawn.features, plan.crossings.front(), 0);
+  require(!drawn.streets.empty() && drawn.features.size() == 1 &&
+          drawn.features.front().kind == LocalSite::Ford &&
+          coveredByStreet(plan.crossings.front().span.center, drawn.streets),
+          "A ford lost its markings or feature identity");
+
+  RiverGeometry steep;
+  steep.addStrip(stream);
+  for (int y = 0; y < size.y; ++y) {
+    for (int x = 0; x < size.x; ++x) heights[y * size.x + x] = 0.038f * x;
+  }
+  steep.sampleFordTerrain(heights.data(), size, size.x);
+  const auto acrossSteepBanks = steep.planRoads({lane});
+  require(acrossSteepBanks.crossings.size() == 1 && acrossSteepBanks.crossings.front().kind == CrossingKind::Bridge,
+          "The planner used a ford on steep banks or looped around the source");
+}
+
+void testRoadsAtRiverJunctions() {
+  const auto approachesAreDry = [](const RiverGeometry& river, const RoadCenterline& path,
+                                    const RoadCenterline& bridge) {
+    for (std::size_t i = 1; i < path.size(); ++i) {
+      const auto a = path[i - 1];
+      const auto b = path[i];
+      if (!bridge.empty() && ((a == bridge.front() && b == bridge.back()) ||
+                              (b == bridge.front() && a == bridge.back()))) continue;
+      const auto steps = std::max(1, static_cast<int>(std::ceil((b - a).length() * 4.f)));
+      for (int j = 0; j <= steps; ++j) {
+        if (river.contains(a + (b - a) * (static_cast<float>(j) / steps))) return false;
+      }
+    }
+    return true;
+  };
+
+  RiverGeometry headwater;
+  headwater.addStrip({{{18,20}}, {{22,20}}, {{18,40}}, {{22,40}}, {{18,80}}, {{22,80}}});
+  const RiverRoad alongSource{{{20,13}, {20,27}, {13,36}}, 7, 0.72f, 1};
+  const auto source = headwater.planRoads({alongSource});
+  require(source.crossings.empty() && source.paths[0] && source.paths[0]->size() > 2 &&
+          source.paths[0]->front() == alongSource.path.front() &&
+          source.paths[0]->back() == alongSource.path.back() &&
+          approachesAreDry(headwater, *source.paths[0], {}),
+          "A path clipping the head of a channel did not follow dry ground");
+
+  RiverGeometry confluence;
+  confluence.addStrip({{{18,-120}}, {{22,-120}}, {{18,30}}, {{22,30}}, {{18,70}}, {{22,70}},
+                       {{18,180}}, {{22,180}}});
+  confluence.addStrip({{{0,52}}, {{0,48}}, {{12,52}}, {{12,48}}, {{20,52}}, {{20,48}}});
+  const RiverRoad busy{{{4,24}, {34,24}}, 60, 0.96f, 1};
+  const RiverRoad local{{{8,42}, {20,50}, {32,60}}, 4, 0.64f, 2};
+  const auto plan = confluence.planRoads({busy, local});
+  require(plan.crossings.size() == 1 && plan.paths[1] && plan.paths[1]->size() > 2 &&
+          plan.paths[1]->front() == local.path.front() && plan.paths[1]->back() == local.path.back(),
+          "The road at a confluence did not reach the existing bridge");
+  const auto& deck = plan.crossings.front().span.path;
+  require(std::find(plan.paths[1]->begin(), plan.paths[1]->end(), deck.front()) != plan.paths[1]->end() &&
+          std::find(plan.paths[1]->begin(), plan.paths[1]->end(), deck.back()) != plan.paths[1]->end() &&
+          approachesAreDry(confluence, *plan.paths[1], deck),
+          "The shared bridge left a wet or disconnected approach at a confluence");
+
+  const std::vector<RoadEdge> edges{{0, 1, 15}, {0, 2, 15}, {0, 3, 15}};
+  auto mesh = buildRoadMesh({{{10, 10}, true}, {{30, 10}, true}, {{0, 0}, true}, {{0, 20}, true}}, edges);
+  replaceRoadPaths(mesh, edges, {{0, std::nullopt, {}}});
+  require(mesh.centerlines[0].empty() && !coveredByStreet({24, 10}, mesh.vertices) &&
+          coveredByStreet({4, 4}, mesh.vertices),
+          "Removing an impassable road either left a stub or removed a usable branch");
+}
+
+void testShoreline() {
+  const std::vector<ShoreCell> cells{
+      {{0, 10}, {{-10,0},{10,0},{10,20},{-10,20}}, Surface::Land},
+      {{20, 10}, {{10,0},{30,0},{30,20},{10,20}}, Surface::Lake},
+      {{40, 10}, {{30,0},{50,0},{50,20},{30,20}}, Surface::Lake}};
+  const Shoreline shore(cells);
+  require(shore.edges(0) == shore.edges(1) && shore.edges(0).size() > 2 && shore.edges(2).empty(),
+          "Wet and dry cells did not share the same sampled shoreline");
+  require(shore.water()->contains({20, 10}) && shore.water()->contains({40, 10}) &&
+          !shore.water()->contains({0, 10}), "Lake footprint does not cover its connected cells");
+  require(!shore.lakes().empty() && !shore.banks().empty() &&
+          std::any_of(shore.lakes().begin(), shore.lakes().end(), [&](const auto& vertex) {
+            return vertex.color != shore.lakes().front().color;
+          }), "Lake shading or the land-side blend is missing");
+  RiverGeometry river;
+  river.addStrip({{{-5,8}}, {{-5,12}}, {{24,8}}, {{24,12}}});
+  river.setWaterFootprint(shore.water());
+  auto visible = river.drawableVertices();
+  shore.blendLakeMouths(visible);
+  require(coveredByStreet({0, 10}, visible) && !coveredByStreet({16, 10}, visible) &&
+          !coveredByStreet({23, 10}, visible), "Direct drawing leaves a river on top of a lake");
+  require(coveredByStreet({16, 10}, shore.lakes()), "The river mouth left a gap in the lake surface");
+  require(river.dryFootprint({{{-2,2}, {2,2}, {2,4}, {-2,4}}}) &&
+          !river.dryFootprint({{{-2,7}, {2,7}, {2,9}, {-2,9}}}) &&
+          !river.dryFootprint({{{18,5}, {22,5}, {22,8}, {18,8}}}),
+          "A building footprint was allowed to reach into a lake or split a wide channel bank");
+  require(std::any_of(visible.begin(), visible.end(), [&](const auto& vertex) {
+            return vertex.color == sf::Color(77, 116, 121);
+          }), "The river mouth did not take on the lake's shoreline color");
+}
+
+void testTerrainRelief() {
+  constexpr int side = 128;
+  constexpr int stride = side + 4;
+  std::vector<float> heights(stride * side);
+  for (int y = 0; y < side; ++y) {
+    for (int x = 0; x < side; ++x) {
+      const sf::Vector2f offset{static_cast<float>(x - side / 2), static_cast<float>(y - side / 2)};
+      const auto dome = std::max(0.f, 1.f - offset.lengthSquared() / (48.f * 48.f));
+      heights[y * stride + x] = 0.14f + 0.75f * dome * dome;
+    }
+  }
+  const auto relief = buildTerrainRelief({side, side}, heights.data(), stride);
+  const auto sunny = relief.getPixel({48, 48});
+  const auto shadow = relief.getPixel({80, 80});
+  const auto summit = relief.getPixel({64, 64});
+  const auto plain = relief.getPixel({4, 4});
+  require(sunny.a < summit.a && summit.a < plain.a && plain.a + 40 < shadow.a &&
+          sf::Color(sunny.r, sunny.g, sunny.b) == sf::Color::Black &&
+          sf::Color(shadow.r, shadow.g, shadow.b) == sf::Color::Black,
+          "Relief tints the terrain or loses the difference between sunny slopes and shadows");
+
+  TerrainCell land, lake, sea;
+  land.boundary = {{0, 0}, {8, 0}, {8, 8}, {0, 8}};
+  land.land = true;
+  land.fill = sf::Color::White;
+  lake.boundary = {{8, 0}, {16, 0}, {16, 8}, {8, 8}};
+  lake.land = lake.lake = true;
+  sea.boundary = {{0, 8}, {8, 8}, {8, 16}, {0, 16}};
+  const auto mesh = buildTerrainMesh({land, lake, sea}, false, 0.f, {16.f, 16.f}, 192);
+  const auto& vertices = mesh[static_cast<std::size_t>(TerrainLayer::Relief)]
+                             [static_cast<std::size_t>(TerrainTexture::None)];
+  require(vertices.size() == 6 && std::all_of(vertices.begin(), vertices.end(), [](const auto& vertex) {
+            return vertex.position.x <= 8 && vertex.position.y <= 8 && vertex.color.a == 192 &&
+                   vertex.texCoords == vertex.position / 16.f;
+          }), "Relief is misaligned with the terrain or shades a water cell");
+}
+
+void testBiomeTransitions() {
+  TerrainCell grass, rock, wood, lake;
+  grass.boundary = {{0, 0}, {8, 0}, {8, 8}, {0, 8}};
+  grass.fill = {120, 144, 60};
+  grass.land = true;
+  rock.boundary = {{8, 0}, {16, 0}, {16, 8}, {8, 8}};
+  rock.fill = {132, 132, 132};
+  rock.land = true;
+  wood.boundary = {{8, 8}, {16, 8}, {16, 16}, {8, 16}};
+  wood.fill = {36, 102, 60};
+  wood.land = true;
+  lake.boundary = {{0, 8}, {8, 8}, {8, 16}, {0, 16}};
+  lake.fill = sf::Color::Blue;
+  lake.land = lake.lake = true;
+
+  const auto flat = buildTerrainMesh({grass, rock, wood, lake}, false, 0.f, {16.f, 16.f}, 255);
+  const auto blended = buildTerrainMesh({grass, rock, wood, lake}, false, 0.f, {16.f, 16.f}, 255, true);
+  const auto layer = [](const TerrainBatches& mesh, TerrainLayer part) -> const std::vector<sf::Vertex>& {
+    return mesh[static_cast<std::size_t>(part)][static_cast<std::size_t>(TerrainTexture::None)];
+  };
+  const auto colorsAt = [](const std::vector<sf::Vertex>& vertices, sf::Vector2f point) {
+    std::vector<sf::Color> colors;
+    for (const auto& vertex : vertices) {
+      if (vertex.position == point) colors.push_back(vertex.color);
+    }
+    return colors;
+  };
+  const auto matches = [](const std::vector<sf::Color>& colors, sf::Color color) {
+    return colors.size() >= 2 && std::all_of(colors.begin(), colors.end(), [color](auto value) {
+      return value == color;
+    });
+  };
+  const auto& land = layer(blended, TerrainLayer::Land);
+  require(colorsAt(layer(flat, TerrainLayer::Land), {8, 4}).empty() &&
+          matches(colorsAt(land, {8, 4}), sf::Color(126, 138, 96)) &&
+          matches(colorsAt(land, {8, 8}), sf::Color(96, 126, 84)),
+          "The shared edge or three-way junction of land biomes has a seam");
+  require(matches(colorsAt(land, {4, 4}), grass.fill) &&
+          std::abs(area(land) - 192.f) < 0.001f &&
+          colorsAt(land, {4, 12}).empty(),
+          "The blend changed the cell interiors, opened a gap, or spilled over the lake");
+  const auto relief = colorsAt(layer(blended, TerrainLayer::Relief), {8, 4});
+  require(!relief.empty() && matches(relief, relief.front()),
+          "The relief mask reintroduced a seam at a blended boundary");
+}
+
+void testTributaries() {
+  constexpr std::size_t width = 17;
+  std::vector<DrainageCell> cells;
+  std::vector<StreamOutlet> outlets;
+  for (std::size_t y = 0; y < width; ++y) {
+    for (std::size_t x = 0; x < width; ++x) {
+      const auto i = y * width + x;
+      DrainageCell cell{{10.f * x, 10.f * y}, 0.24f + 0.032f * std::abs(static_cast<int>(x) - 8), 0.56f, true, {}};
+      if (x > 0) cell.neighbors.push_back(i - 1);
+      if (x + 1 < width) cell.neighbors.push_back(i + 1);
+      if (y > 0) cell.neighbors.push_back(i - width);
+      if (y + 1 < width) cell.neighbors.push_back(i + width);
+      if (x == 8) outlets.push_back({i, cell.center, true});
+      cells.push_back(std::move(cell));
+    }
+  }
+  const auto creeks = buildTributaries(cells, outlets);
+  const auto repeated = buildTributaries(cells, outlets);
+  require(creeks.size() >= 4 && creeks.size() == repeated.size(), "A wet valley produced too few stable tributaries");
+  std::set<std::pair<float, float>> channels;
+  for (const auto& outlet : outlets) channels.emplace(outlet.position.x, outlet.position.y);
+  for (std::size_t i = 0; i < creeks.size(); ++i) {
+    const auto& creek = creeks[i];
+    require(creek.path == repeated[i].path && creek.path.size() >= 4 && creek.width < 2.2f && creek.tributary,
+            "A tributary was unstable, too short, or wider than a main river");
+    const auto mouth = creek.path.back();
+    require(channels.count({mouth.x, mouth.y}) == 1, "A tributary did not join the downstream channel");
+    for (const auto point : creek.path) channels.emplace(point.x, point.y);
+  }
+
+  std::vector<DrainageCell> coastal;
+  for (std::size_t i = 0; i < 8; ++i) {
+    DrainageCell cell{{10.f * i, 0}, 0.25f + 0.036f * i, 0.60f, true, {}};
+    if (i > 0) cell.neighbors.push_back(i - 1);
+    if (i < 7) cell.neighbors.push_back(i + 1);
+    coastal.push_back(std::move(cell));
+  }
+  const auto runoff = buildTributaries(coastal, {{0, {-5, 0}, false}});
+  require(runoff.size() == 1 && !runoff.front().tributary && runoff.front().path.back() == sf::Vector2f(-5, 0),
+          "An independent brook did not reach its shoreline outlet");
+}
+
+void testRiverChannelWidths() {
+  const std::vector<RiverChannel> channels{
+      {{{5, 0}, {10, 0}, {20, 0}, {30, 0}}, 0.22f, 0.45f},
+      {{{10, -20}, {10, -10}, {10, 0}}, 0.22f, 2.f},
+      {{{0, -20}, {0, -10}, {10, -10}}, 0.22f, 1.8f}};
+  const auto width = riverChannelWidths(channels);
+  require(std::abs(width[0][0] - 0.22f) < 0.0001f &&
+          width[1][1] > width[2].back() && width[0][1] > width[1].back() &&
+          width[0].back() >= width[0][1] && width[1].back() >= width[1][1],
+          "A receiving channel becomes narrower than its upstream flow");
+}
+
+void testVegetation() {
+  LocalCellInput cell{{{0,0},{46,0},{46,44},{0,44}}, {22,22}, {}, 4, 17,
+                      LocalLandUse::Countryside, 0.8f};
+  cell.cover = VegetationCover::Woodland;
+  cell.moisture = 0.76f;
+  RiverGeometry water;
+  water.addStrip({{{32,0}}, {{36,0}}, {{32,45}}, {{36,45}}});
+  const std::vector<RoadClearance> roads{{{{0,22},{46,22}}, 1.4f}};
+  LocalDetailMesh first, repeated, barren;
+  first.features.push_back({4, LocalSite::Farm, 0, {12, 12}, 4.f, {}});
+  repeated.features = first.features;
+  appendVegetation(first, {cell}, roads, &water);
+  appendVegetation(repeated, {cell}, roads, &water);
+  require(!first.vegetation.empty() && sameVertices(first.vegetation, repeated.vegetation),
+          "Forest vegetation is missing or changes across cache regeneration");
+  for (const auto& vertex : first.vegetation) {
+    require(std::abs(vertex.position.y - 22.f) > 1.35f && !water.contains(vertex.position) &&
+            (vertex.position - sf::Vector2f(12, 12)).length() >= 3.9f,
+            "Vegetation overlaps a road, river, or farmyard");
+  }
+  LocalDetailMesh meadow;
+  meadow.features = first.features;
+  cell.cover = VegetationCover::Meadow;
+  appendVegetation(meadow, {cell}, roads, &water);
+  const auto trees = [](const LocalDetailMesh& mesh) {
+    std::set<std::pair<float, float>> crowns;
+    for (const auto& vertex : mesh.vegetation) {
+      if (vertex.color == sf::Color(95, 133, 70)) crowns.emplace(vertex.position.x, vertex.position.y);
+    }
+    return crowns.size();
+  };
+  require(trees(first) >= 60 && trees(first) > 3 * trees(meadow),
+          "Woodland lost its dense canopy relative to open terrain");
+  cell.cover = VegetationCover::None;
+  appendVegetation(barren, {cell}, {}, nullptr);
+  require(barren.vegetation.empty(), "Barren terrain grew vegetation");
 }
 
 void testLayout(const RoadCrossing& boundary) {
@@ -349,13 +779,14 @@ struct TileFixture {
   }
 };
 
-std::vector<std::uint8_t> capture(LocalMap& local, sf::RenderTexture& target, std::size_t cell) {
+std::vector<std::uint8_t> capture(LocalMap& local, sf::RenderTexture& target, std::size_t cell,
+                                  bool vegetation = true) {
   const auto x = static_cast<float>(cell % 10) * 10.f;
   const auto y = static_cast<float>(cell / 10) * 10.f;
   const sf::View view(sf::FloatRect({x + 1.f, y + 1.f}, {8.f, 8.f}));
   target.setView(view);
   target.clear(sf::Color::White);
-  local.draw(target, view, false, false, 0.f, true);
+  local.draw(target, view, false, false, 0.f, true, vegetation);
   target.display();
   const auto image = target.getTexture().copyToImage();
   const auto* pixels = image.getPixelsPtr();
@@ -365,8 +796,13 @@ std::vector<std::uint8_t> capture(LocalMap& local, sf::RenderTexture& target, st
 void testStreaming() {
   sf::RenderTexture target({64, 64});
   auto original = std::make_unique<TileFixture>(0.0);
+  original->cells[57]->biom = biom::FORREST;
+  original->cells[57]->humidity = 0.8f;
   LocalMap local;
   local.prepare(original->map);
+  const auto trees = capture(local, target, 57);
+  require(trees != capture(local, target, 57, false) && trees == capture(local, target, 57),
+          "The vegetation toggle did not hide and restore cached trees");
   const auto before = capture(local, target, 0);
   const auto feature = local.featureAt({5.f, 5.f}, false);
   require(feature && feature->name == "West Cave", "Loaded site could not be inspected");
@@ -392,16 +828,94 @@ void testStreaming() {
 }
 }
 
+void testReliefColors() {
+  TerrainCell woodland, rock;
+  woodland.boundary = {{0, 0}, {8, 0}, {8, 8}, {0, 8}};
+  woodland.land = true;
+  woodland.fill = {54, 100, 74};
+  rock.boundary = {{8, 0}, {16, 0}, {16, 8}, {8, 8}};
+  rock.land = true;
+  rock.fill = {182, 149, 115};
+
+  auto terrain = buildTerrainMesh({woodland, rock}, false, 0.f, {16.f, 8.f}, 255);
+  sf::Texture shade;
+  require(shade.loadFromImage(sf::Image({1, 1}, sf::Color(0, 0, 0, 90))),
+          "Could not upload the relief texture");
+  LayersManager layers;
+  layers.getLayer("land")->addMesh(std::move(terrain[static_cast<std::size_t>(TerrainLayer::Land)][0]));
+  layers.getLayer("relief")->addMesh(std::move(terrain[static_cast<std::size_t>(TerrainLayer::Relief)][0]), &shade);
+  sf::RenderTexture frame({16, 8});
+  frame.clear();
+  layers.draw(frame);
+  frame.display();
+  const auto image = frame.getTexture().copyToImage();
+  const auto testColors = [](sf::Color base, sf::Color lit) {
+    const auto factor = static_cast<float>(lit.r) / base.r;
+    require(lit.r < base.r && std::abs(lit.g - base.g * factor) < 1.5f &&
+            std::abs(lit.b - base.b * factor) < 1.5f, "Shading shifts the terrain color");
+    return factor;
+  };
+  require(testColors(woodland.fill, image.getPixel({4, 4})) >
+          testColors(rock.fill, image.getPixel({12, 4})),
+          "Dark woodland is shaded as strongly as exposed rock");
+}
+
+void testLakePan() {
+  const Shoreline shore({
+      {{0, 10}, {{-10,0},{10,0},{10,20},{-10,20}}, Surface::Land},
+      {{20, 10}, {{10,0},{30,0},{30,20},{10,20}}, Surface::Lake}});
+  RiverGeometry river;
+  river.addStrip({{{-5,8}, sf::Color::White}, {{-5,12}, sf::Color::White},
+                  {{24,8}, sf::Color::White}, {{24,12}, sf::Color::White}});
+  river.setWaterFootprint(shore.water());
+  LayersManager layers;
+  auto* lake = layers.getLayer("lakes");
+  lake->addMesh(shore.lakes());
+  layers.getLayer("rivers")->addMesh(river.drawableVertices());
+  sf::RenderTexture frame({96, 96});
+  const auto colorAt = [&](sf::FloatRect bounds, sf::Vector2f point, bool drawRiver, bool useRaster) {
+    frame.setView(sf::View(bounds));
+    frame.clear();
+    const sf::Transform raster;
+    if (drawRiver) layers.draw(frame, useRaster ? &raster : nullptr);
+    else lake->drawGeometry(frame);
+    frame.display();
+    return frame.getTexture().copyToImage().getPixel(sf::Vector2u(frame.mapCoordsToPixel(point)));
+  };
+  for (const bool useRaster : {true, false}) {
+    const sf::FloatRect view({useRaster ? -1.f : 3.f, 2.f}, {24, 16});
+    require(colorAt(view, {18, 10}, true, useRaster) == colorAt(view, {18, 10}, false, useRaster),
+            "The lake changes color when panning over a formerly submerged river segment");
+    require(colorAt(view, {6, 10}, true, useRaster) == sf::Color::White,
+            "The river disappeared upstream of the lake while panning");
+  }
+}
+
 int main(int argc, char** argv) {
   try {
     testCrossing();
     testRoadOpacity();
+    testSeaRoutesAtRiverMouth();
     testWholeTown();
     testCityScale();
     testSites();
     testFeatureAccess();
     testBridgeGeometry();
-    if (argc > 1 && std::string_view(argv[1]) == "--streaming") testStreaming();
+    testSharedBridges();
+    testBridgeConstructionCost();
+    testFords();
+    testRoadsAtRiverJunctions();
+    testShoreline();
+    testTerrainRelief();
+    testBiomeTransitions();
+    testTributaries();
+    testRiverChannelWidths();
+    testVegetation();
+    if (argc > 1 && std::string_view(argv[1]) == "--streaming") {
+      testStreaming();
+      testLakePan();
+      testReliefColors();
+    }
     return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

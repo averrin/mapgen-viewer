@@ -32,7 +32,7 @@ find_package(Git REQUIRED)
 set(engine_dir "${PROJECT_BINARY_DIR}/libmapgen-source")
 file(COPY include/libmapgen/include include/libmapgen/src DESTINATION "${engine_dir}")
 file(REAL_PATH "${PROJECT_BINARY_DIR}" engine_parent_dir)
-foreach(patch IN ITEMS libmapgen-sfml3 libmapgen-progress libmapgen-states libmapgen-urban libmapgen-settlements)
+foreach(patch IN ITEMS libmapgen-sfml3 libmapgen-progress libmapgen-states libmapgen-urban libmapgen-settlements libmapgen-relief)
   set(engine_patch "${PROJECT_BINARY_DIR}/${patch}.patch")
   configure_file("cmake/${patch}.patch" "${engine_patch}" COPYONLY)
   execute_process(
@@ -82,7 +82,10 @@ add_executable(mapgen
   src/TerrainMesh.cpp
   src/RoadMesh.cpp
   src/RiverGeometry.cpp
+  src/Tributaries.cpp
+  src/Shoreline.cpp
   src/LocalDetail.cpp
+  src/Vegetation.cpp
   src/SiteLayout.cpp
   src/LocalMap.cpp
   src/TownLayout.cpp
@@ -122,12 +125,16 @@ include(CTest)
 if(BUILD_TESTING)
   add_executable(mapgen-local-road-tests
     tests/local-roads.cpp
+    src/TerrainMesh.cpp
     src/LocalDetail.cpp
+    src/Vegetation.cpp
     src/SiteLayout.cpp
     src/LocalMap.cpp
     src/TownLayout.cpp
     src/RoadMesh.cpp
     src/RiverGeometry.cpp
+    src/Tributaries.cpp
+    src/Shoreline.cpp
     src/Layers.cpp
     src/Walker.cpp
   )

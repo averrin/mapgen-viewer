@@ -6,9 +6,10 @@
 
 class Walker {
 public:
-  Walker(const std::vector<sf::Vector2f>& route, bool reverse);
+  Walker(const std::vector<sf::Vector2f>& route, bool reverse, bool bySea = false);
   void advance(float seconds, float speed = 42.f);
   sf::CircleShape shape{2.25f};
+  bool bySea;
 
 private:
   struct Waypoint {

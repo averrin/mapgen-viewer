@@ -35,9 +35,11 @@ Polygon clip(const Polygon& boundary, Point first, Point second) {
   return result;
 }
 
-void fill(std::vector<sf::Vertex>& out, const Polygon& polygon, sf::Color color) {
+template<typename ColorAt>
+void fill(std::vector<sf::Vertex>& out, const Polygon& polygon, ColorAt color) {
   for (std::size_t i = 1; i + 1 < polygon.size(); ++i) {
-    out.insert(out.end(), {{polygon.front(), color}, {polygon[i], color}, {polygon[i + 1], color}});
+    out.insert(out.end(), {{polygon.front(), color(polygon.front())}, {polygon[i], color(polygon[i])},
+                           {polygon[i + 1], color(polygon[i + 1])}});
   }
 }
 
@@ -88,6 +90,7 @@ float distanceToArterial(Point point, const LocalCellInput& cell) {
 
 std::vector<Point> parcelSites(const LocalCellInput& cell, std::mt19937& random) {
   const auto unit = [&] { return std::generate_canonical<float, 24>(random); };
+
   std::vector<float> triangleAreas;
   float area = 0.f;
   const auto origin = cell.boundary.front();
@@ -146,13 +149,23 @@ struct ParcelRoad {
 }
 
 void appendLocalDetail(LocalDetailMesh& mesh, const LocalCellInput& cell,
-                       const std::vector<LocalSegment>& waterways) {
+                       const std::vector<LocalSegment>& waterways, const RiverGeometry* rivers) {
   if (cell.boundary.size() < 3) return;
   std::mt19937 random(cell.seed);
   const auto sites = parcelSites(cell, random);
   if (sites.empty()) return;
   const auto count = sites.size();
   const auto unit = [&] { return std::generate_canonical<float, 24>(random); };
+  const auto coastFade = [&](Point point, sf::Color color) {
+    float distance = 4.5f;
+    for (const auto& [a, b] : cell.shoreBlend) distance = std::min(distance, distanceToSegment(point, a, b));
+    for (const auto& [a, b] : waterways) {
+      distance = std::min(distance, std::max(0.f, (distanceToSegment(point, a, b) - 1.15f) * 2.f));
+    }
+    const auto t = distance / 4.5f;
+    color.a = static_cast<std::uint8_t>(color.a * t * t * (3.f - 2.f * t));
+    return color;
+  };
 
   std::vector<Polygon> parcels;
   parcels.reserve(count);
@@ -163,7 +176,7 @@ void appendLocalDetail(LocalDetailMesh& mesh, const LocalCellInput& cell,
     }
     const auto opacity = static_cast<std::uint8_t>(7.f + unit() * 21.f);
     const auto shade = unit() < 0.5f ? sf::Color(233, 217, 153, opacity) : sf::Color(10, 24, 21, opacity);
-    fill(mesh.ground, parcel, shade);
+    fill(mesh.ground, parcel, [&](Point point) { return coastFade(point, shade); });
     parcels.push_back(std::move(parcel));
   }
 
@@ -172,7 +185,8 @@ void appendLocalDetail(LocalDetailMesh& mesh, const LocalCellInput& cell,
   for (std::size_t i = 0; i < count; ++i) {
     for (std::size_t j = i + 1; j < count; ++j) {
       if (const auto face = sharedFace(parcels[i], sites[i], sites[j])) {
-        mesh.edges.insert(mesh.edges.end(), {{face->first, outline}, {face->second, outline}});
+        mesh.edges.insert(mesh.edges.end(), {{face->first, coastFade(face->first, outline)},
+                                             {face->second, coastFade(face->second, outline)}});
         faces.push_back({i, j, (face->first + face->second) / 2.f});
       }
     }
@@ -182,18 +196,27 @@ void appendLocalDetail(LocalDetailMesh& mesh, const LocalCellInput& cell,
   const bool town = cell.use == LocalLandUse::Town;
   const bool traveled = std::any_of(cell.roadCrossings.begin(), cell.roadCrossings.end(),
                                     [](const auto& road) { return road.traffic > 0; });
-  const bool ruralFarm = !town && cell.fertility > 0.6f && traveled && unit() < 0.18f;
-  const bool mill = !town && traveled && cell.fertility > 0.42f && cell.seed % 7 == 0;
-  if (cell.site || ruralFarm || mill) {
+  const bool ruralFarm = !town && cell.fertility > 0.6f && traveled && unit() < 0.25f;
+  const bool ruralMill = !town && traveled && (!cell.site || cell.site == LocalSite::Farm || cell.site == LocalSite::Inn);
+  const bool watermill = ruralMill && !waterways.empty() && cell.fertility > 0.34f && cell.seed % 5 == 0;
+  const bool windmill = ruralMill && cell.fertility > 0.50f && cell.seed % 7 == 0 &&
+                        (cell.cover == VegetationCover::Meadow || cell.cover == VegetationCover::Sparse);
+  if (cell.site || ruralFarm || watermill || windmill) {
     std::vector<LocalSegment> approaches;
     for (const auto& road : cell.roadCrossings) approaches.emplace_back(cell.center, road.position);
-    if (cell.site) {
-      if (*cell.site != LocalSite::Inn || traveled) {
-        appendSiteLayout(mesh, cell, *cell.site, approaches, waterways);
-      }
-    } else if (!(mill && appendSiteLayout(mesh, cell, LocalSite::Mill, approaches, waterways)) && ruralFarm) {
-      appendSiteLayout(mesh, cell, LocalSite::Farm, approaches, waterways);
-    }
+    std::vector<SitePlot> occupied;
+    const auto publish = [&](LocalSite site) {
+      const auto plot = appendSiteLayout(mesh, cell, site, approaches, waterways, occupied, rivers);
+      if (!plot) return false;
+      occupied.push_back(*plot);
+      return true;
+    };
+    const auto primary = cell.site ? cell.site : ruralFarm ? std::optional{LocalSite::Farm} : std::nullopt;
+    const bool settled = primary && (*primary != LocalSite::Inn || traveled) && publish(*primary);
+    const bool hasWatermill = watermill && publish(LocalSite::Mill);
+    if (windmill && !hasWatermill) publish(LocalSite::Windmill);
+    if (settled && !town && (*primary == LocalSite::Inn ||
+        (*primary == LocalSite::Farm && (cell.site || cell.seed % 3 == 0)))) publish(LocalSite::Well);
   }
   if (!town) return;
 
@@ -295,7 +318,10 @@ const char* localSiteName(LocalSite site) {
   case LocalSite::Lighthouse: return "Lighthouse";
   case LocalSite::Cave: return "Cave";
   case LocalSite::Mill: return "Watermill";
+  case LocalSite::Windmill: return "Windmill";
   case LocalSite::Bridge: return "Bridge";
+  case LocalSite::Ford: return "Ford";
+  case LocalSite::Well: return "Well";
   }
   return "";
 }
@@ -308,24 +334,56 @@ void appendBridges(std::vector<sf::Vertex>& vertices, std::vector<LocalFeature>&
           return feature.kind == LocalSite::Bridge && (feature.position - bridge.center).lengthSquared() < 0.25f;
         })) continue;
 
-    constexpr sf::Color rail(86, 66, 47);
-    constexpr sf::Color deck(156, 128, 94);
-    sf::Vector2f lastSide;
-    for (std::size_t i = 0; i < bridge.path.size(); ++i) {
-      const auto a = bridge.path[i == 0 ? i : i - 1];
-      const auto b = bridge.path[std::min(i + 1, bridge.path.size() - 1)];
-      const auto tangent = b - a;
-      const auto side = tangent.lengthSquared() > 0.0001f ? normal(tangent.normalized()) * width : lastSide;
-      if (i > 0) {
-        const auto first = bridge.path[i - 1];
-        const auto last = bridge.path[i];
-        quad(vertices, first - lastSide, last - side, last + side, first + lastSide, rail);
-        quad(vertices, first - lastSide * 0.76f, last - side * 0.76f,
-             last + side * 0.76f, first + lastSide * 0.76f, deck);
-      }
-      lastSide = side;
-    }
-    features.push_back({parent, LocalSite::Bridge, ordinal++, bridge.center,
-                        std::max(width, bridge.length / 2.f), {}});
+    appendBridgeDeck(vertices, features, bridge, parent, ordinal++, width);
   }
+}
+
+void appendCrossing(std::vector<sf::Vertex>& vertices, std::vector<LocalFeature>& features,
+                    const RiverCrossing& crossing, std::size_t ordinal) {
+  const auto& span = crossing.span;
+  if (crossing.kind == CrossingKind::Bridge) {
+    appendBridgeDeck(vertices, features, span, crossing.parent, ordinal, crossing.halfWidth);
+    return;
+  }
+  const auto heading = (span.path.back() - span.path.front()).normalized();
+  const auto halfWidth = std::clamp(crossing.halfWidth * 0.82f, 0.33f, 0.86f);
+  const auto side = normal(heading) * halfWidth;
+  const auto wetStart = span.center - heading * (crossing.waterWidth / 2.f);
+  const auto wetEnd = span.center + heading * (crossing.waterWidth / 2.f);
+  quad(vertices, wetStart - side, wetEnd - side, wetEnd + side, wetStart + side, {116, 128, 112, 145});
+
+  const auto stones = std::max(2, static_cast<int>(std::ceil(crossing.waterWidth / 0.42f)));
+  for (int i = 0; i < stones; ++i) {
+    const auto middle = wetStart + (wetEnd - wetStart) * ((i + 0.5f) / stones);
+    const auto stoneCenter = middle + side * (i % 2 ? 0.2f : -0.2f);
+    const auto along = heading * (crossing.waterWidth / stones * 0.28f);
+    const auto across = side * 0.50f;
+    quad(vertices, stoneCenter - along - across, stoneCenter + along - across,
+                   stoneCenter + along + across, stoneCenter - along + across, {200, 190, 155, 204});
+  }
+  features.push_back({crossing.parent, LocalSite::Ford, ordinal, span.center,
+                      std::max(halfWidth, span.length / 2.f), {}});
+}
+
+void appendBridgeDeck(std::vector<sf::Vertex>& vertices, std::vector<LocalFeature>& features,
+                      const BridgeSpan& bridge, std::size_t parent, std::size_t ordinal, float width) {
+  constexpr sf::Color rail(86, 66, 47);
+  constexpr sf::Color deck(156, 128, 94);
+  sf::Vector2f lastSide;
+  for (std::size_t i = 0; i < bridge.path.size(); ++i) {
+    const auto a = bridge.path[i == 0 ? i : i - 1];
+    const auto b = bridge.path[std::min(i + 1, bridge.path.size() - 1)];
+    const auto tangent = b - a;
+    const auto side = tangent.lengthSquared() > 0.0001f ? normal(tangent.normalized()) * width : lastSide;
+    if (i > 0) {
+      const auto first = bridge.path[i - 1];
+      const auto last = bridge.path[i];
+      quad(vertices, first - lastSide, last - side, last + side, first + lastSide, rail);
+      quad(vertices, first - lastSide * 0.76f, last - side * 0.76f,
+           last + side * 0.76f, first + lastSide * 0.76f, deck);
+    }
+    lastSide = side;
+  }
+  features.push_back({parent, LocalSite::Bridge, ordinal, bridge.center,
+                      std::max(width, bridge.length / 2.f), {}});
 }

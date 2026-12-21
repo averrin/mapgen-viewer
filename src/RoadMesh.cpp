@@ -1,5 +1,6 @@
 #include "mapgen/RoadMesh.hpp"
 #include "mapgen/RiverGeometry.hpp"
+#include <set>
 
 #include <algorithm>
 #include <cmath>
@@ -114,6 +115,7 @@ RoadMesh buildRoadMesh(const std::vector<RoadNode>& nodes, const std::vector<Roa
   RoadMesh mesh;
   mesh.vertices.reserve(edges.size() * (sampleCount - 1) * 6);
   mesh.centerlines.resize(edges.size());
+  mesh.edgeOffsets.resize(edges.size() + 1);
 
   std::vector<std::array<End, 2>> ends(edges.size());
   std::vector<std::vector<Connection>> connections(nodes.size());
@@ -135,6 +137,10 @@ RoadMesh buildRoadMesh(const std::vector<RoadNode>& nodes, const std::vector<Roa
     connections[edge.second].push_back({i, 1});
   }
 
+  const auto triangles = [&](std::size_t edgeIndex) -> std::vector<sf::Vertex>& {
+    const auto& edge = edges[edgeIndex];
+    return nodes[edge.first].land && nodes[edge.second].land ? mesh.vertices : mesh.seaVertices;
+  };
   const auto end = [&](Connection link) -> End& { return ends[link.edge][link.end]; };
   for (std::size_t i = 0; i < nodes.size(); ++i) {
     auto& links = connections[i];
@@ -173,12 +179,14 @@ RoadMesh buildRoadMesh(const std::vector<RoadNode>& nodes, const std::vector<Roa
     for (const auto link : links) {
       const auto& branch = end(link);
       const auto color = branch.stroke.color;
-      mesh.vertices.insert(mesh.vertices.end(), {{position, color}, {branch.right, color},
-                                                 {branch.left, color}});
+      auto& vertices = triangles(link.edge);
+      if (&vertices == &mesh.vertices) mesh.junctionEdges.push_back(link.edge);
+      vertices.insert(vertices.end(), {{position, color}, {branch.right, color}, {branch.left, color}});
     }
   }
 
   for (std::size_t i = 0; i < edges.size(); ++i) {
+    mesh.edgeOffsets[i] = mesh.vertices.size();
     const auto& [first, second] = ends[i];
     if (first.length == 0.f) continue;
     const auto& edge = edges[i];
@@ -204,6 +212,7 @@ RoadMesh buildRoadMesh(const std::vector<RoadNode>& nodes, const std::vector<Roa
       }
     }
 
+    auto& vertices = triangles(i);
     float traveled = 0.f;
     sf::Vertex previousLeft{first.left, first.stroke.color};
     sf::Vertex previousRight{first.right, first.stroke.color};
@@ -220,11 +229,78 @@ RoadMesh buildRoadMesh(const std::vector<RoadNode>& nodes, const std::vector<Roa
       const auto offset = normal(normalized(tangent, first.direction)) * style.radius;
       const sf::Vertex left{j + 1 == path.size() ? second.right : position + offset, style.color};
       const sf::Vertex right{j + 1 == path.size() ? second.left : position - offset, style.color};
-      mesh.vertices.insert(mesh.vertices.end(), {previousLeft, previousRight, right,
-                                                 previousLeft, right, left});
+      vertices.insert(vertices.end(), {previousLeft, previousRight, right, previousLeft, right, left});
       previousLeft = left;
       previousRight = right;
     }
   }
+  mesh.edgeOffsets.back() = mesh.vertices.size();
   return mesh;
+}
+
+void replaceRoadPaths(RoadMesh& mesh, const std::vector<RoadEdge>& edges,
+                      std::vector<RoadPathEdit> edits) {
+  if (edits.empty()) return;
+  std::vector<bool> replaced(edges.size()), blocked(edges.size());
+  for (const auto& edit : edits) {
+    replaced[edit.edge] = true;
+    blocked[edit.edge] = edit.path.empty();
+    if (edit.continuation) {
+      replaced[*edit.continuation] = true;
+      blocked[*edit.continuation] = edit.path.empty();
+    }
+  }
+  std::vector<sf::Vertex> vertices;
+  vertices.reserve(mesh.vertices.size());
+  for (std::size_t i = 0; i < mesh.junctionEdges.size(); ++i) {
+    if (blocked[mesh.junctionEdges[i]]) continue;
+    const auto triangle = mesh.vertices.begin() + 3 * i;
+    vertices.insert(vertices.end(), triangle, triangle + 3);
+  }
+  for (std::size_t i = 0; i < edges.size(); ++i) {
+    if (!replaced[i]) vertices.insert(vertices.end(), mesh.vertices.begin() + mesh.edgeOffsets[i],
+                                      mesh.vertices.begin() + mesh.edgeOffsets[i + 1]);
+  }
+  std::stable_sort(edits.begin(), edits.end(), [&](const auto& a, const auto& b) {
+    return edges[a.edge].traffic > edges[b.edge].traffic;
+  });
+  using PointKey = std::pair<float, float>;
+  std::set<std::pair<PointKey, PointKey>> drawn;
+  for (auto& edit : edits) {
+    const auto& path = edit.path;
+    if (path.empty()) {
+      mesh.centerlines[edit.edge].clear();
+      if (edit.continuation) mesh.centerlines[*edit.continuation].clear();
+      continue;
+    }
+    const auto style = roadStyle(edges[edit.edge], true);
+    sf::Vector2f lastOffset;
+    for (std::size_t i = 0; i < path.size(); ++i) {
+      const auto delta = path[std::min(i + 1, path.size() - 1)] - path[i > 0 ? i - 1 : i];
+      const auto offset = normal(normalized(delta, {1.f, 0.f})) * style.radius;
+      if (i > 0) {
+        const auto first = path[i - 1];
+        const auto second = path[i];
+        const PointKey firstKey{first.x, first.y};
+        const PointKey secondKey{second.x, second.y};
+        const auto ends = std::minmax(firstKey, secondKey);
+        if (drawn.emplace(ends.first, ends.second).second) {
+          const sf::Vertex a{first + lastOffset, style.color};
+          const sf::Vertex b{first - lastOffset, style.color};
+          const sf::Vertex c{second - offset, style.color};
+          const sf::Vertex d{second + offset, style.color};
+          vertices.insert(vertices.end(), {a, b, c, a, c, d});
+        }
+      }
+      lastOffset = offset;
+    }
+    if (edit.continuation) {
+      const auto middle = path.begin() + path.size() / 2;
+      mesh.centerlines[edit.edge].assign(path.begin(), middle + 1);
+      mesh.centerlines[*edit.continuation].assign(middle, path.end());
+    } else {
+      mesh.centerlines[edit.edge] = std::move(edit.path);
+    }
+  }
+  mesh.vertices = std::move(vertices);
 }

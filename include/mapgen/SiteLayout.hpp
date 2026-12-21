@@ -10,4 +10,5 @@ struct SitePlot {
 std::optional<SitePlot> appendSiteLayout(LocalDetailMesh& mesh, const LocalCellInput& cell,
                                          LocalSite site, const std::vector<LocalSegment>& streets,
                                          const std::vector<LocalSegment>& waterways,
-                                         const std::vector<SitePlot>& occupied = {});
+                                         const std::vector<SitePlot>& occupied = {},
+                                         const RiverGeometry* rivers = nullptr);

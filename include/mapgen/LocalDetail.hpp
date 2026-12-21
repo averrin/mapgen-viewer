@@ -9,7 +9,8 @@
 #include "mapgen/RiverGeometry.hpp"
 
 enum class LocalLandUse { Countryside, Town };
-enum class LocalSite { Civic, Port, Fishing, Market, Mine, Farm, Inn, Fort, Lighthouse, Cave, Mill, Bridge };
+enum class LocalSite { Civic, Port, Fishing, Market, Mine, Farm, Inn, Fort, Lighthouse, Cave, Mill, Bridge, Well, Windmill, Ford };
+enum class VegetationCover { None, Sparse, Meadow, Woodland, Rainforest };
 
 struct LocalFeature {
   std::size_t parent;
@@ -21,6 +22,9 @@ struct LocalFeature {
 };
 
 const char* localSiteName(LocalSite site);
+inline bool isRiverCrossing(LocalSite site) {
+  return site == LocalSite::Bridge || site == LocalSite::Ford;
+}
 
 struct LocalCellInput {
   std::vector<sf::Vector2f> boundary;
@@ -37,6 +41,9 @@ struct LocalCellInput {
   std::vector<LocalSegment> shore;
   std::optional<sf::Vector2f> landing;
   std::string siteName;
+  std::vector<LocalSegment> shoreBlend;
+  VegetationCover cover = VegetationCover::None;
+  float moisture = 0.f;
 };
 
 struct LocalDetailMesh {
@@ -44,12 +51,17 @@ struct LocalDetailMesh {
   std::vector<sf::Vertex> edges;
   std::vector<sf::Vertex> streets;
   std::vector<sf::Vertex> buildings;
+  std::vector<sf::Vertex> vegetation;
   std::vector<std::vector<sf::Vector2f>> walks;
   std::vector<LocalFeature> features;
 };
 
 void appendLocalDetail(LocalDetailMesh& mesh, const LocalCellInput& cell,
-                       const std::vector<LocalSegment>& waterways = {});
+                       const std::vector<LocalSegment>& waterways = {}, const RiverGeometry* rivers = nullptr);
 void appendBridges(std::vector<sf::Vertex>& vertices, std::vector<LocalFeature>& features,
                    const std::vector<sf::Vector2f>& road, const RiverGeometry& rivers,
                    std::size_t parent, std::size_t& ordinal, float width);
+void appendCrossing(std::vector<sf::Vertex>& vertices, std::vector<LocalFeature>& features,
+                    const RiverCrossing& crossing, std::size_t ordinal);
+void appendBridgeDeck(std::vector<sf::Vertex>& vertices, std::vector<LocalFeature>& features,
+                      const BridgeSpan& bridge, std::size_t parent, std::size_t ordinal, float width);

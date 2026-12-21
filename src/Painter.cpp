@@ -21,6 +21,8 @@
 #include "mapgen/hslColor.hpp"
 #include "mapgen/TerrainMesh.hpp"
 #include "mapgen/RoadMesh.hpp"
+#include "mapgen/Shoreline.hpp"
+#include "mapgen/Tributaries.hpp"
 
 #include <stdexcept>
 #include <set>
@@ -75,12 +77,10 @@ std::uint8_t channel(float value) {
     watermark.setOutlineColor(bgColor);
     watermark.setOutlineThickness(1.f);
     loadImages(assets / "images");
-    if (!shader_blur.loadFromFile(assets / "blur.frag", sf::Shader::Type::Fragment) ||
-        !shader_mask.loadFromFile(assets / "mask.frag", sf::Shader::Type::Fragment)) {
-      throw std::runtime_error("Could not load the MapGen layer shaders");
+    if (!shader_blur.loadFromFile(assets / "blur.frag", sf::Shader::Type::Fragment)) {
+      throw std::runtime_error("Could not load the MapGen water blur shader");
     }
     shader_blur.setUniform("texture", sf::Shader::CurrentTexture);
-    shader_mask.setUniform("texture", sf::Shader::CurrentTexture);
   }
 
   void Painter::loadImages(const fs::path& directory) {
@@ -124,12 +124,15 @@ std::uint8_t channel(float value) {
     camera.reset(size);
     window->setView(camera.view());
     inspection.clear();
+    reliefReady = false;
     resetRoutes();
   }
 
   void Painter::resetRoutes() {
     localMap.reset();
     riverGeometry.reset();
+    shoreline.reset();
+    riverMesh.clear();
     walkers.clear();
     invalidate();
   }
@@ -200,26 +203,95 @@ std::uint8_t channel(float value) {
   void Painter::drawRivers() {
     if (!riverGeometry) {
       auto geometry = std::make_shared<RiverGeometry>();
-      for (const auto* river : mapgen->map->rivers) {
-        if (!river || !river->points || river->points->size() < 2) continue;
-        const auto count = river->points->size();
+      const auto& map = *mapgen->map;
+      std::unordered_map<const Region*, std::size_t> cellIds;
+      std::unordered_map<const sf::Vector2<double>*, std::size_t> siteIds;
+      for (std::size_t i = 0; i < map.regions.size(); ++i) {
+        cellIds.emplace(map.regions[i], i);
+        siteIds.emplace(map.regions[i]->site, i);
+      }
+      const auto renderChannel = [&](const RoadCenterline& path, const std::vector<float>& widths,
+                                      unsigned steps) {
+        if (path.size() < 2) return;
         sw::Spline line;
-        line.setThickness(3.f);
-        line.setColor(sf::Color(66, 66, 96, channel(255.f * (count - 1) / count)));
-        for (std::size_t i = 0; i < count; ++i) {
-          line.addVertex(i, sf::Vector2f(*(*river->points)[i]));
-          line.setThickness(i, 2.f * i / count);
+        line.setThickness(1.f);
+        line.setColor(sf::Color(59, 94, 112));
+        for (std::size_t i = 0; i < path.size(); ++i) {
+          line.addVertex(i, path[i]);
+          line.setThickness(i, widths[i]);
         }
         line.setBezierInterpolation();
-        line.setInterpolationSteps(10);
+        line.setInterpolationSteps(steps);
         line.smoothHandles();
         line.update();
         geometry->addStrip(line.getThickVertices());
+      };
+      std::vector<RiverChannel> channels;
+      std::vector<StreamOutlet> outlets;
+      std::vector<bool> riverCells(map.regions.size());
+      for (const auto* river : mapgen->map->rivers) {
+        if (!river || !river->points || river->points->size() < 2) continue;
+        std::vector<sf::Vector2f> path;
+        for (const auto* point : *river->points) {
+          if (!point) continue;
+          const auto position = sf::Vector2f(*point);
+          if (path.empty() || path.back() != position) path.push_back(position);
+          const auto found = siteIds.find(point);
+          if (found != siteIds.end() && !riverCells[found->second]) {
+            riverCells[found->second] = true;
+            outlets.push_back({found->second, position, true});
+          }
+        }
+        if (path.size() > 1) channels.push_back({std::move(path), 0.f, 6.f});
       }
+      std::vector<DrainageCell> drainage;
+      drainage.reserve(map.regions.size());
+      for (auto* region : map.regions) {
+        const auto id = drainage.size();
+        DrainageCell cell{sf::Vector2f(*region->site), region->getHeight(region->site), region->humidity,
+                          region->megaCluster->isLand && region->biom != biom::LAKE, {}};
+        if (cell.land) {
+          for (const auto* neighbor : region->neighbors) {
+            const auto found = cellIds.find(neighbor);
+            if (found != cellIds.end()) cell.neighbors.push_back(found->second);
+          }
+          std::sort(cell.neighbors.begin(), cell.neighbors.end());
+          const auto& coast = shoreline->edges(id);
+          if (!riverCells[id] && !coast.empty()) {
+            const auto midpoint = [](const LocalSegment& edge) { return (edge.first + edge.second) / 2.f; };
+            const auto mouth = std::min_element(coast.begin(), coast.end(), [&](const auto& a, const auto& b) {
+              return (midpoint(a) - cell.center).lengthSquared() < (midpoint(b) - cell.center).lengthSquared();
+            });
+            outlets.push_back({id, midpoint(*mouth), false});
+          }
+        }
+        drainage.push_back(std::move(cell));
+      }
+      auto streams = buildTributaries(drainage, outlets);
+      const auto mainCount = channels.size();
+      for (auto& stream : streams) {
+        channels.push_back({std::move(stream.path), 0.22f, stream.width});
+      }
+      const auto widths = riverChannelWidths(channels);
+      for (std::size_t i = 0; i < channels.size(); ++i) {
+        renderChannel(channels[i].path, widths[i], i < mainCount ? 10 : 6);
+      }
+      if (std::getenv("MAPGEN_LOCAL_PROFILE")) {
+        const auto tributaries = std::count_if(streams.begin(), streams.end(), [](const auto& stream) {
+          return stream.tributary;
+        });
+        std::clog << "Small waterways: " << streams.size() << " (" << tributaries << " tributaries)\n";
+      }
+      geometry->setWaterFootprint(shoreline->water());
+      const auto& terrain = mapgen->heightMap();
+      geometry->sampleFordTerrain(terrain.GetConstSlabPtr(), {terrain.GetWidth(), terrain.GetHeight()},
+                                  terrain.GetStride());
+      riverMesh = geometry->drawableVertices();
+      shoreline->blendLakeMouths(riverMesh);
       riverGeometry = std::move(geometry);
       localMap.setRiverGeometry(riverGeometry);
     }
-    layers.getLayer("rivers")->addMesh(riverGeometry->vertices(), nullptr, sf::PrimitiveType::TriangleStrip);
+    layers.getLayer("rivers")->addMesh(riverMesh);
   }
 
   void Painter::drawRoads() {
@@ -281,14 +353,33 @@ std::uint8_t channel(float value) {
       std::size_t first;
       std::optional<std::size_t> second;
     };
+    const auto dryLand = [](const Region* region) {
+      return region->megaCluster->isLand && region->biom != biom::LAKE;
+    };
     RoadGraph graph;
     std::vector<RouteSegments> segments;
     segments.reserve(edges.size());
     const bool local = camera.showsLocalDetail();
+    std::vector<sf::Vector2f> directions(nodes.size());
+    std::map<std::size_t, sf::Vector2f> dryAnchors;
+    if (local && riverGeometry) {
+      for (const auto& edge : edges) {
+        if (!dryLand(nodes[edge.first]) || !dryLand(nodes[edge.second])) continue;
+        const auto delta = sf::Vector2f(*nodes[edge.second]->site - *nodes[edge.first]->site);
+        if (delta.lengthSquared() < 0.0001f) continue;
+        const auto bias = delta.normalized() * std::sqrt(1.f + static_cast<float>(edge.traffic));
+        directions[edge.first] += bias;
+        directions[edge.second] -= bias;
+      }
+    }
     for (std::size_t i = 0; i < nodes.size(); ++i) {
       const auto* region = nodes[i];
       const auto id = local ? localMap.anchor(*region) : RoadPointId{RoadPointKind::Anchor, i};
-      graph.addNode(id, {sf::Vector2f(*region->site), region->megaCluster->isLand});
+      const auto position = sf::Vector2f(*region->site);
+      const auto anchor = local && riverGeometry && dryLand(region)
+          ? riverGeometry->roadAnchor(position, position + directions[i]) : position;
+      if (anchor != position) dryAnchors.emplace(id.first, anchor);
+      graph.addNode(id, {anchor, dryLand(region)});
     }
     for (const auto& edge : edges) {
       const auto* crossing = local ? localMap.crossing(*nodes[edge.first], *nodes[edge.second]) : nullptr;
@@ -301,11 +392,9 @@ std::uint8_t channel(float value) {
       }
     }
 
-    auto mesh = buildRoadMesh(graph.nodes(), graph.edges(), local ? riverGeometry.get() : nullptr);
+    auto mesh = buildRoadMesh(graph.nodes(), graph.edges());
     if (local && riverGeometry) {
-      riverGeometry->clipRoads(mesh.vertices);
-      std::map<std::size_t, std::size_t> ordinals;
-      std::vector<LocalFeature> features;
+      std::vector<RiverRoad> riverRoads(segments.size());
       for (std::size_t i = 0; i < edges.size(); ++i) {
         const auto& segment = segments[i];
         const auto& edge = edges[i];
@@ -318,12 +407,36 @@ std::uint8_t channel(float value) {
         }
         const auto parent = std::min(localMap.anchor(*nodes[edge.first]).first,
                                      localMap.anchor(*nodes[edge.second]).first);
-        appendBridges(mesh.vertices, features, path, *riverGeometry, parent, ordinals[parent],
-                      landRoadRadius(edge) + 0.13f);
+        riverRoads[i] = {std::move(path), edge.traffic, landRoadRadius(edge), parent};
       }
-      localMap.setArterialBridges(std::move(features));
+      auto plan = riverGeometry->planRoads(riverRoads);
+      std::vector<RoadPathEdit> edits;
+      for (std::size_t i = 0; i < segments.size(); ++i) {
+        if (plan.paths[i]) edits.push_back({segments[i].first, segments[i].second, std::move(*plan.paths[i])});
+      }
+      replaceRoadPaths(mesh, graph.edges(), std::move(edits));
+      riverGeometry->clipRoads(mesh.vertices);
+      std::map<std::size_t, std::size_t> ordinals;
+      std::vector<LocalFeature> features;
+      for (const auto& crossing : plan.crossings) {
+        appendCrossing(mesh.vertices, features, crossing, ordinals[crossing.parent]++);
+      }
+      std::vector<RoadClearance> mainRoads;
+      for (std::size_t i = 0; i < graph.edges().size(); ++i) {
+        const auto& edge = graph.edges()[i];
+        if (!graph.nodes()[edge.first].land && !graph.nodes()[edge.second].land) continue;
+        const auto radius = landRoadRadius(edge) + 0.18f;
+        const auto& path = mesh.centerlines[i];
+        for (std::size_t j = 1; j < path.size(); ++j) {
+          mainRoads.push_back({{path[j - 1], path[j]}, radius});
+        }
+      }
+      localMap.setArterialCrossings(std::move(features), std::move(plan.crossings), std::move(dryAnchors),
+                                  std::move(mainRoads));
     }
-    layers.getLayer("roads")->addMesh(std::move(mesh.vertices));
+    auto roadLayer = layers.getLayer("roads");
+    roadLayer->addMesh(std::move(mesh.vertices));
+    roadLayer->addMesh(std::move(mesh.seaVertices));
 
     walkers.clear();
     if (world) return;
@@ -332,32 +445,35 @@ std::uint8_t channel(float value) {
       const auto& regions = route->regions;
       const auto* first = regions.front();
       const auto* last = regions.back();
-      const bool forward = first->city && starts.insert(first).second;
-      const bool reverse = last->city && starts.insert(last).second;
+      const bool forward = first->city && !starts.count(first);
+      const bool reverse = last->city && !starts.count(last);
       if (!forward && !reverse) continue;
 
-      std::vector<sf::Vector2f> path{sf::Vector2f(*first->site)};
+      std::vector<sf::Vector2f> path{graph.nodes()[nodeIndex.at(first)].position};
       const auto append = [&](std::size_t segment, bool forward) {
         const auto& line = mesh.centerlines[segment];
+        if (line.size() < 2) return false;
         if (forward) path.insert(path.end(), line.begin() + 1, line.end());
         else path.insert(path.end(), line.rbegin() + 1, line.rend());
+        return true;
       };
+      bool connected = true;
       auto previous = nodeIndex.at(first);
       for (std::size_t i = 1; i < regions.size(); ++i) {
         const auto next = nodeIndex.at(regions[i]);
         const auto key = edgeKey(previous, next);
         const auto& segment = segments[edgeIndex.at(key)];
         if (previous == key.first) {
-          append(segment.first, true);
-          if (segment.second) append(*segment.second, true);
+          connected = append(segment.first, true) && (!segment.second || append(*segment.second, true));
         } else {
-          if (segment.second) append(*segment.second, false);
-          append(segment.first, false);
+          connected = (!segment.second || append(*segment.second, false)) && append(segment.first, false);
         }
+        if (!connected) break;
         previous = next;
       }
-      if (forward) walkers.emplace_back(path, false);
-      if (reverse) walkers.emplace_back(path, true);
+      if (!connected) continue;
+      if (forward && starts.insert(first).second) walkers.emplace_back(path, false, route->seaPath);
+      if (reverse && starts.insert(last).second) walkers.emplace_back(path, true, route->seaPath);
     }
   }
 
@@ -458,15 +574,15 @@ std::uint8_t channel(float value) {
     auto* water = layers.getLayer("water");
     water->shader = blur ? &shader_blur : nullptr;
     layers.getLayer("landBorder")->enabled = blur;
-    auto* land = layers.getLayer("land");
+    layers.getLayer("land");
     layers.getLayer("forrest")->enabled = useTextures;
     layers.getLayer("lakes");
     layers.getLayer("stateAreas")->enabled = areas || camera.detail() == MapDetail::World ||
                                               (camera.showsProvinces() && provinceColors);
     layers.getLayer("urban")->enabled = camera.detail() != MapDetail::World;
-    auto* rivers = layers.getLayer("rivers");
-    rivers->mask = land;
-    rivers->maskShader = &shader_mask;
+    layers.getLayer("relief")->enabled = relief;
+    layers.getLayer("shoreDetail");
+    layers.getLayer("rivers");
 
     layers.getLayer("roads")->enabled = roads;
     layers.getLayer("heights")->enabled = heights;
@@ -479,7 +595,7 @@ std::uint8_t channel(float value) {
     drawTerrain();
     drawRivers();
     if (camera.showsProvinces()) drawProvinceBorders();
-    if (roads) drawRoads();
+    if (roads || camera.showsLocalDetail()) drawRoads();
     if (states) drawBorders();
     if (wind) drawWind();
     prepareAnnotations();
@@ -705,10 +821,24 @@ std::uint8_t channel(float value) {
   }
 
   void Painter::drawTerrain() {
+    if (!shoreline) {
+      std::vector<ShoreCell> shoreCells;
+      shoreCells.reserve(mapgen->map->regions.size());
+      for (auto* region : mapgen->map->regions) {
+        const auto surface = region->biom == biom::LAKE ? Surface::Lake :
+                             region->megaCluster->isLand ? Surface::Land : Surface::Sea;
+        ShoreCell cell{sf::Vector2f(*region->site), {}, surface};
+        for (const auto* point : region->getPoints()) cell.boundary.emplace_back(*point);
+        shoreCells.push_back(std::move(cell));
+      }
+      shoreline = std::make_shared<Shoreline>(std::move(shoreCells));
+      localMap.setShoreline(shoreline);
+    }
     std::vector<TerrainCell> cells;
     cells.reserve(mapgen->map->regions.size());
     const bool local = camera.detail() == MapDetail::Local;
     const bool world = camera.detail() == MapDetail::World;
+    const bool blendBiomes = camera.showsLocalDetail() && !minerals;
     const bool provinces = camera.showsProvinces();
     const std::array provinceTints{
         sf::Color(205, 168, 106, 109), sf::Color(63, 90, 114, 110),
@@ -716,9 +846,8 @@ std::uint8_t channel(float value) {
         sf::Color(105, 76, 124, 109), sf::Color(185, 185, 109, 109)};
     for (auto* region : mapgen->map->regions) {
       TerrainCell cell;
-      const auto points = region->getPoints();
-      cell.boundary.reserve(points.size());
-      for (auto* point : points) cell.boundary.emplace_back(*point);
+      cell.boundary = shoreline->boundary(cells.size());
+      if (!shoreline->edges(cells.size()).empty()) cell.shorelineCenter = sf::Vector2f(*region->site);
 
       const auto& biome = region->biom;
       const auto palette = biomColors.find(biome);
@@ -763,9 +892,9 @@ std::uint8_t channel(float value) {
         cell.coastShade = shade.TurnToRGB();
         cell.coastShade.a = 180;
       }
-      if ((edges || local) && (cell.land || !blur)) {
-        cell.outline = edges ? 1.f : 0.3f;
-        cell.outlineColor = edges ? sf::Color(100, 100, 100) : sf::Color(35, 40, 35, 145);
+      if ((edges || (local && cell.land && !cell.shorelineCenter)) && !cell.lake) {
+        cell.outline = edges ? 1.f : blendBiomes ? 0.2f : 0.3f;
+        cell.outlineColor = edges ? sf::Color(100, 100, 100) : sf::Color(35, 40, 35, blendBiomes ? 78 : 145);
       }
       if (useTextures) {
         if (biome == biom::FORREST || biome == biom::RAIN_FORREST) {
@@ -792,12 +921,13 @@ std::uint8_t channel(float value) {
           }
         }
       }
-      if (!world && region->urbanCity && (local || region->urbanCity->builtUp.size() > 1)) {
+      if (cell.shorelineCenter) cell.elevation = 0.f;
+      if (!world && !cell.lake && region->urbanCity && (local || region->urbanCity->builtUp.size() > 1)) {
         const bool detailed = camera.showsLocalDetail();
         cell.urbanArea = region->city ? sf::Color(223, 180, 130, detailed ? 148 : 228)
                                      : sf::Color(199, 144, 106, detailed ? 113 : 197);
       }
-      if (region->cluster->isLand) {
+      if (region->cluster->isLand && !cell.lake) {
         if (heights) cell.heightOverlay = sf::Color(channel(255.f * height / 1.6f), 20, 20);
         if (temp) {
           const float t = region->temperature;
@@ -810,9 +940,18 @@ std::uint8_t channel(float value) {
       cells.push_back(std::move(cell));
     }
 
-    auto batches = buildTerrainMesh(cells, blur, static_cast<float>(landBorderHeight));
+    const auto& heightsMap = mapgen->heightMap();
+    const sf::Vector2i heightSize{heightsMap.GetWidth(), heightsMap.GetHeight()};
+    if (relief && !reliefReady && heightSize.x > 0 && heightSize.y > 0) {
+      const auto image = buildTerrainRelief(heightSize, heightsMap.GetConstSlabPtr(), heightsMap.GetStride());
+      reliefReady = reliefTexture.loadFromImage(image);
+      if (reliefReady) reliefTexture.setSmooth(true);
+    }
+    const std::uint8_t reliefOpacity = relief && reliefReady ? (world ? 192 : 255) : 0;
+    auto batches = buildTerrainMesh(cells, blur, static_cast<float>(landBorderHeight),
+                                    sf::Vector2f(heightSize), reliefOpacity, blendBiomes);
     constexpr std::array names{"water", "landBorder", "land", "forrest", "lakes",
-                               "stateAreas", "urban", "heights", "temp", "hum"};
+                               "stateAreas", "urban", "relief", "heights", "temp", "hum"};
     constexpr std::array textures{"", "tt", "st", "snow", "pt", ""};
     for (std::size_t layer = 0; layer < batches.size(); ++layer) {
       auto* target = layers.getLayer(names[layer]);
@@ -820,8 +959,15 @@ std::uint8_t channel(float value) {
         auto& vertices = batches[layer][material];
         if (vertices.empty()) continue;
         const auto texture = textures[material][0] ? images.find(textures[material]) : images.end();
-        target->addMesh(std::move(vertices), texture != images.end() ? &texture->second : nullptr);
+        const auto* materialTexture = layer == static_cast<std::size_t>(TerrainLayer::Relief) ? &reliefTexture :
+                                      texture != images.end() ? &texture->second : nullptr;
+        target->addMesh(std::move(vertices), materialTexture);
       }
+    }
+    layers.getLayer("lakes")->addMesh(shoreline->lakes());
+    if (camera.showsLocalDetail()) {
+      layers.getLayer("shoreDetail")->addMesh(shoreline->shallows());
+      layers.getLayer("shoreDetail")->addMesh(shoreline->banks());
     }
   }
 
@@ -843,9 +989,9 @@ std::uint8_t channel(float value) {
     const bool local = camera.showsLocalDetail();
     if (local) localMap.prepare(*mapgen->map);
     drawMap(refreshView);
-    if (local) {
+    if (local && detailedRoadsBuilt) {
       localMap.draw(*window, camera.view(), roads, showWalkers,
-                    elapsed.asSeconds(), refreshView);
+                    elapsed.asSeconds(), refreshView, vegetation);
     }
 
     window->setView(sf::View(sf::FloatRect({0.f, 0.f}, sf::Vector2f(size))));
@@ -857,9 +1003,9 @@ std::uint8_t channel(float value) {
         const auto position = walker.shape.getPosition();
         const sf::Vector2f pixel(window->mapCoordsToPixel(position, camera.view()));
         if (!visible(pixel, 8.f * uiScale)) continue;
-        if (local && riverGeometry && riverGeometry->contains(position)) {
+        if (local && !walker.bySea && riverGeometry && riverGeometry->contains(position)) {
           const auto feature = localMap.featureAt(position, roads);
-          if (!feature || feature->kind != LocalSite::Bridge) continue;
+          if (!feature || !isRiverCrossing(feature->kind)) continue;
         }
         auto marker = walker.shape;
         marker.setPosition(pixel);

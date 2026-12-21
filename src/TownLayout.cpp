@@ -171,7 +171,7 @@ void addCrossStreets(RoadGraph& graph, TownFrontages& fronts, const std::vector<
   for (std::size_t i = 0; i < town.cells.size(); ++i) {
     const auto& cell = town.cells[i];
     std::vector<std::size_t> ends;
-    const unsigned maxStreets = large ? 5 : 2;
+    const unsigned maxStreets = large ? 5 : 3;
     for (std::size_t j = 0; j < (large ? directions.size() : 4) && ends.size() < maxStreets; ++j) {
       const auto direction = directions[j];
       if (std::any_of(fronts[i].begin(), fronts[i].end(), [&](const Frontage& road) {
@@ -229,7 +229,8 @@ std::vector<std::vector<SitePlot>> addCitySites(LocalDetailMesh& mesh, const Loc
   const auto place = [&](std::size_t index, LocalSite site) {
     std::vector<LocalSegment> segments;
     for (const auto& road : streets[index]) segments.emplace_back(road.start, road.end);
-    const auto plot = appendSiteLayout(mesh, town.cells[index], site, segments, town.waterways, plots[index]);
+    const auto plot = appendSiteLayout(mesh, town.cells[index], site, segments, town.waterways,
+                                       plots[index], town.rivers.get());
     if (plot) plots[index].push_back(*plot);
     return plot.has_value();
   };
@@ -262,6 +263,22 @@ std::vector<std::vector<SitePlot>> addCitySites(LocalDetailMesh& mesh, const Loc
       if (!town.cells[i].site && plots[i].empty() && place(i, LocalSite::Market)) break;
     }
   }
+  if (!place(town.center, LocalSite::Well)) {
+    for (std::size_t i = 0; i < town.cells.size(); ++i) {
+      if (i != town.center && place(i, LocalSite::Well)) break;
+    }
+  }
+  if (large) {
+    for (std::size_t i = 0; i < town.cells.size(); ++i) {
+      if (i != town.center && town.cells[i].residents >= 8500 && town.cells[i].seed % 2 == 0) {
+        const auto parent = town.cells[i].parent;
+        const bool hasWell = std::any_of(mesh.features.begin(), mesh.features.end(), [&](const auto& feature) {
+          return feature.parent == parent && feature.kind == LocalSite::Well;
+        });
+        if (!hasWell) place(i, LocalSite::Well);
+      }
+    }
+  }
   return plots;
 }
 
@@ -285,12 +302,12 @@ void addBlocks(LocalDetailMesh& mesh, const LocalTownInput& town, const TownFron
       const auto across = perpendicular(direction);
       const float core = 1.f - std::clamp(((road.start + road.end) / 2.f - center).length() /
                                         std::max(1.f, townRadius), 0.f, 1.f);
-      const float pitch = 2.45f - core * (large ? 0.86f : 0.56f) - populationDensity * 0.29f;
+      const float pitch = 2.08f - core * (large ? 0.76f : 0.50f) - populationDensity * 0.24f;
       const float setback = road.mainRoad ? 1.65f : 0.83f;
       const float depth = 0.68f + core * 0.40f;
       for (float side : {-1.f, 1.f}) {
-        for (float along = pitch * 1.18f; along + pitch * 0.48f < length; along += pitch) {
-          if (unitFloat() > 0.28f + core * 0.63f + populationDensity * 0.08f) continue;
+        for (float along = pitch * 1.04f; along + pitch * 0.48f < length; along += pitch) {
+          if (unitFloat() > 0.43f + core * 0.48f + populationDensity * 0.08f) continue;
           const auto streetPoint = road.start + direction * (along + (unitFloat() - 0.5f) * pitch * 0.18f);
           const auto acrossFront = across * side;
           const auto position = streetPoint + acrossFront * (setback + depth * 0.55f);
@@ -299,7 +316,7 @@ void addBlocks(LocalDetailMesh& mesh, const LocalTownInput& town, const TownFron
           const auto depthVector = acrossFront * (depth * 0.42f);
           const std::array roof{position - lengthVector - depthVector, position + lengthVector - depthVector,
                                 position + lengthVector + depthVector, position - lengthVector + depthVector};
-          if (!fits(cell, roof)) continue;
+          if (!fits(cell, roof) || (town.rivers && !town.rivers->dryFootprint(roof))) continue;
 
           const float radius = std::hypot(halfLength, depth * 0.42f);
           if (std::any_of(occupied[i].begin(), occupied[i].end(), [&](const SitePlot& building) {
@@ -343,6 +360,7 @@ void appendTownWalk(LocalDetailMesh& mesh, const RoadGraph& graph,
   std::vector<std::vector<std::size_t>> connections(graph.nodes().size());
   for (std::size_t i = 0; i < graph.edges().size(); ++i) {
     const auto& edge = graph.edges()[i];
+    if (strokes.centerlines[i].size() < 2) continue;
     connections[edge.first].push_back(i);
     connections[edge.second].push_back(i);
   }
@@ -402,15 +420,27 @@ void appendTownLayout(LocalDetailMesh& mesh, const LocalTownInput& town) {
   addCrossStreets(graph, fronts, anchors, town, axis, traffic, large);
   auto strokes = buildRoadMesh(graph.nodes(), graph.edges(), town.rivers.get());
   if (town.rivers) {
-    town.rivers->clipRoads(strokes.vertices);
-    std::size_t ordinal = 0;
+    std::vector<RiverRoad> riverRoads;
+    const auto parent = town.cells[town.center].parent;
     for (const auto& [first, second] : seams) {
       const auto& incoming = strokes.centerlines[first];
       const auto& outgoing = strokes.centerlines[second];
       std::vector<Point> path(incoming.begin(), incoming.end());
       path.insert(path.end(), outgoing.begin() + 1, outgoing.end());
-      appendBridges(strokes.vertices, mesh.features, path, *town.rivers, town.cells[town.center].parent,
-                    ordinal, 0.40f);
+      riverRoads.push_back({std::move(path), graph.edges()[first].traffic,
+                            landRoadRadius(graph.edges()[first]), parent});
+    }
+    const std::vector<RiverCrossing> noCrossings;
+    auto plan = town.rivers->planRoads(riverRoads, town.arterialCrossings ? *town.arterialCrossings : noCrossings);
+    std::vector<RoadPathEdit> edits;
+    for (std::size_t i = 0; i < seams.size(); ++i) {
+      if (plan.paths[i]) edits.push_back({seams[i].first, seams[i].second, std::move(*plan.paths[i])});
+    }
+    replaceRoadPaths(strokes, graph.edges(), std::move(edits));
+    town.rivers->clipRoads(strokes.vertices);
+    std::size_t ordinal = 0;
+    for (const auto& crossing : plan.crossings) {
+      appendCrossing(strokes.vertices, mesh.features, crossing, ordinal++);
     }
   }
   mesh.streets.insert(mesh.streets.end(), strokes.vertices.begin(), strokes.vertices.end());

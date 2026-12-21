@@ -3,7 +3,7 @@
 #include <memory>
 #include <optional>
 
-#include "mapgen/LocalDetail.hpp"
+#include "mapgen/Vegetation.hpp"
 
 namespace sf {
 class RenderTarget;
@@ -12,6 +12,7 @@ class View;
 
 class Map;
 class Region;
+class Shoreline;
 
 std::optional<sf::Vector2f> localRoadCrossing(const Region& first, const Region& second);
 
@@ -26,9 +27,12 @@ public:
   const RoadCrossing* crossing(const Region& first, const Region& second) const;
   std::optional<LocalFeature> featureAt(sf::Vector2f position, bool roads) const;
   void setRiverGeometry(std::shared_ptr<const RiverGeometry> rivers);
-  void setArterialBridges(std::vector<LocalFeature> features);
+  void setShoreline(std::shared_ptr<const Shoreline> shoreline);
+  void setArterialCrossings(std::vector<LocalFeature> features, std::vector<RiverCrossing> crossings,
+                         std::map<std::size_t, sf::Vector2f> roadAnchors,
+                         std::vector<RoadClearance> mainRoads);
   void draw(sf::RenderTarget& target, const sf::View& view, bool roads, bool showWalkers,
-            float elapsed, bool waitForVisible);
+            float elapsed, bool waitForVisible, bool vegetation = true);
 
 private:
   struct Cache;

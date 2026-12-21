@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <map>
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -58,10 +59,21 @@ using RoadCenterline = std::vector<sf::Vector2f>;
 
 struct RoadMesh {
   std::vector<sf::Vertex> vertices;
+  std::vector<sf::Vertex> seaVertices;
   std::vector<RoadCenterline> centerlines;
+  std::vector<std::size_t> edgeOffsets;
+  std::vector<std::size_t> junctionEdges;
+};
+
+struct RoadPathEdit {
+  std::size_t edge;
+  std::optional<std::size_t> continuation;
+  RoadCenterline path;
 };
 
 class RiverGeometry;
 RoadMesh buildRoadMesh(const std::vector<RoadNode>& nodes, const std::vector<RoadEdge>& edges,
                        const RiverGeometry* rivers = nullptr);
 float landRoadRadius(const RoadEdge& edge);
+void replaceRoadPaths(RoadMesh& mesh, const std::vector<RoadEdge>& edges,
+                      std::vector<RoadPathEdit> edits);

@@ -70,16 +70,27 @@ The MapGen panel can also switch directly between zoom levels.
 - **Local** shows individual cell boundaries and exposes the selected cell’s
   terrain, climate, and economy data.
 
+Terrain relief uses northwest lighting to shade the existing terrain colors.
+**MapGen → Special layers → Terrain relief** toggles the shading.
+
 At **×4** and above, the viewer streams and caches local parcels, streets,
-and buildings. Parcels vary in size, with finer detail near roads and in towns.
+buildings, wells, and vegetation. Neighboring land biomes blend near shared
+edges. Trees, shrubs, and grass vary by biome and moisture. **MapGen → Info toggles → Vegetation** controls their visibility.
+Parcels vary in size, with finer detail near roads and in towns.
 Main roads and route markers follow a shared graph across cell boundaries.
 Local streets inherit the opacity of the main roads that feed them. Each town
 uses one street plan across its urban cells. Large cities add secondary streets,
 civic squares, markets, and denser street fronts. Ports and fishing villages
 build piers along the shore, and forts, mines, farms, inns, caves, and lighthouses
 have their own layouts. Slopes and waterways shape the street network.
-At close zoom, short tracks join rural buildings to the road network, watermills
-sit on accessible riverbanks, and bridges mark road crossings. Open the
+At close zoom, short tracks join rural buildings to the road network.
+Watermills sit on accessible riverbanks, and windmills serve farms and roads
+in open country. Busy roads get first choice of bridge sites. Wider crossings
+cost more to build, so roads can share a bridge, ford a narrow reach with
+gentle banks, or take a short dry route around a river end. Small streams
+follow the terrain into rivers,
+lakes, and the sea. Rivers end at the drawn shoreline, and
+lake shallows and coastal shelves blend into the shore at close zoom. Open the
 inspector with **I** and hover over a local feature to see its identity.
 Right-click to keep that feature selected while panning.
 
@@ -91,8 +102,8 @@ Run the local road and subdivision regressions with `ctest --test-dir build`.
 With an X11 display, run `./build/mapgen-local-road-tests --streaming` for the
 cache eviction and map reset checks.
 
-At **×2** and above, the map shows province colors, borders, and names.
-Use **MapGen → Info toggles → Province colors** to show or hide province fills.
+At **×2** and above, the map shows province borders and names.
+Use **MapGen → Info toggles → Province colors** to turn on province fills.
 The inspector identifies the selected province on land. Select a province
 under **Objects → Provinces** to highlight its cells on the map.
 The map seed determines whether generation creates two, three, or four countries.
